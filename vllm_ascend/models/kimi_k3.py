@@ -29,7 +29,7 @@ from transformers import BatchFeature
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.multimodal import BaseDummyOptions, ImageDummyOptions
-from vllm.distributed import divide, get_pp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import divide, get_ep_group, get_pp_group, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, get_act_fn
@@ -104,7 +104,9 @@ from vllm.transformers_utils.processor import cached_get_image_processor
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.eplb.core.eplb_utils import generate_realtime_global_placement
 from vllm_ascend.ops.activation import AscendSituAndMul, SituActivationConfig
 from vllm_ascend.ops.kimi_kda import uses_kimi_k3_global_inputs_embeds
 from vllm_ascend.ops.kimi_kda_state import kimi_kda_state_shape
@@ -1187,13 +1189,31 @@ class KimiK3TextModel(nn.Module, EagleModelMixin):
             (".fused_qkv_a_proj", ".q_a_proj", 0),
             (".fused_qkv_a_proj", ".kv_a_proj_with_mqa", 1),
         ]
-        expert_params_mapping = fused_moe_make_expert_params_mapping(
+        base_expert_params_mapping = fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="w1",
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
             num_experts=self.config.num_experts,
         )
+        realtime_eplb = get_ascend_config().eplb_config.realtime_eplb
+        if realtime_eplb:
+            placement = generate_realtime_global_placement(
+                self.config.num_experts,
+                get_ep_group().world_size,
+                get_ascend_config().eplb_config.num_redundant_experts,
+            )
+            base_by_logical_and_shard = {
+                (logical_id, shard_id): (param_name, weight_name)
+                for param_name, weight_name, logical_id, shard_id in base_expert_params_mapping
+            }
+            expert_params_mapping = []
+            for physical_id, logical_id in enumerate(placement.flatten().tolist()):
+                for shard_id in ("w1", "w2", "w3"):
+                    param_name, weight_name = base_by_logical_and_shard[(logical_id, shard_id)]
+                    expert_params_mapping.append((param_name, weight_name, physical_id, shard_id))
+        else:
+            expert_params_mapping = base_expert_params_mapping
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
@@ -1220,23 +1240,29 @@ class KimiK3TextModel(nn.Module, EagleModelMixin):
                 param.weight_loader(param, loaded_weight, shard_id)
                 break
             else:
+                original_name = name
+                matched_expert = False
                 for param_name, weight_name, expert_id, shard_id in expert_params_mapping:
-                    if weight_name not in name:
+                    if weight_name not in original_name:
                         continue
-                    name = name.replace(weight_name, param_name)
-                    name = _resolve_packed_expert_weight_name(name, params_dict)
-                    if is_pp_missing_parameter(name, self):
+                    resolved_name = original_name.replace(weight_name, param_name)
+                    resolved_name = _resolve_packed_expert_weight_name(resolved_name, params_dict)
+                    if is_pp_missing_parameter(resolved_name, self):
+                        matched_expert = True
                         break
-                    param = params_dict[name]
+                    param = params_dict[resolved_name]
                     param.weight_loader(
                         param,
                         loaded_weight,
-                        name,
+                        resolved_name,
                         expert_id=expert_id,
                         shard_id=shard_id,
                     )
-                    break
-                else:
+                    matched_expert = True
+                    name = resolved_name
+                    if not realtime_eplb:
+                        break
+                if not matched_expert:
                     if name.endswith(".bias") and name not in params_dict:
                         continue
                     name = maybe_remap_kv_scale_name(name, params_dict)

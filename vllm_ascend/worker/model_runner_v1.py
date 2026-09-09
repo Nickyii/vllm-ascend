@@ -19,6 +19,7 @@
 
 import logging
 import math
+import os
 import sys
 import time
 from collections import defaultdict
@@ -499,8 +500,12 @@ class NPUModelRunner(GPUModelRunner):
 
         eplb_config = self.ascend_config.eplb_config
         self.dynamic_eplb = eplb_config.dynamic_eplb
-        self.eplb_enable = self.dynamic_eplb or (eplb_config.expert_map_path is not None)
+        self.realtime_eplb = eplb_config.realtime_eplb
+        self.eplb_enable = self.dynamic_eplb or self.realtime_eplb or (eplb_config.expert_map_path is not None)
         if self.dynamic_eplb:
+            self.eplb_heat_collection_stage = eplb_config.eplb_heat_collection_stage
+            self.eplb_pd_thresholds = self.max_num_reqs * self.uniform_decode_query_len
+            self.eplb_heat_collection_status = True
             self.is_eplb_warmuped = False
             self.policy_type = eplb_config.eplb_policy_type
             self.eplb_loader = D2DExpertWeightLoader()
@@ -514,14 +519,6 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.process = self.eplb_process._launch_process()
             self.eplb_updator = EplbUpdator(eplb_config, self.eplb_loader, self.eplb_process, self.process)
-            # In pd colocation scenarios, we find that prefill/decode requests result in different
-            # expert workloads. To reduce expert imbalance more effectively, we can coolect eplb
-            # heat exclusively on a single stage rather than both prefill/decode.
-            self.eplb_heat_collection_stage = eplb_config.eplb_heat_collection_stage
-            # Currently, we set the maximum of tokens in decode stage as the threshold to distinguish
-            # prefill with decode.
-            self.eplb_pd_thresholds = self.max_num_reqs * self.uniform_decode_query_len
-            self.eplb_heat_collection_status = True
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -1855,6 +1852,7 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        realtime_eplb_prefill_mask = None
         with record_function_or_nullcontext("prepare input"):
             with self.synchronize_input_prep():
                 # Fix up prev_req_id_to_index for requests that were discarded
@@ -1973,6 +1971,33 @@ class NPUModelRunner(GPUModelRunner):
 
                 num_tokens_padded = batch_desc.num_tokens
                 num_reqs_padded = batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
+                if self.realtime_eplb:
+                    prefill_mask_np = np.zeros(num_tokens_padded, dtype=np.bool_)
+                    token_offset = 0
+                    for req_idx, scheduled in enumerate(num_scheduled_tokens_np):
+                        prompt_remaining = max(
+                            int(self.input_batch.num_prompt_tokens[req_idx])
+                            - int(self.input_batch.num_computed_tokens_cpu[req_idx]),
+                            0,
+                        )
+                        prefill_count = min(int(scheduled), prompt_remaining)
+                        prefill_mask_np[token_offset : token_offset + prefill_count] = True
+                        token_offset += int(scheduled)
+                    realtime_eplb_prefill_mask = torch.from_numpy(prefill_mask_np).to(
+                        self.device,
+                        non_blocking=True,
+                    )
+                    if os.environ.get("REALTIME_EPLB_DEBUG", "0") == "1":
+                        logger.warning(
+                            "[rt_eplb] step kind=execute dp=%s tp=%s tokens=%s padded=%s "
+                            "prefill=%s reqs=%s dummy=0",
+                            self.parallel_config.data_parallel_rank,
+                            self.parallel_config.rank,
+                            int(scheduler_output.total_num_scheduled_tokens),
+                            int(num_tokens_padded),
+                            int(prefill_mask_np.sum()),
+                            int(num_reqs),
+                        )
                 ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
                     should_ubatch,
                     num_scheduled_tokens_np,
@@ -2130,6 +2155,7 @@ class NPUModelRunner(GPUModelRunner):
                 has_sinks=self._has_sinks,
                 input_ids=input_ids,
                 eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
+                realtime_eplb_prefill_mask=realtime_eplb_prefill_mask,
             ),
             self.maybe_get_kv_connector_output(
                 scheduler_output,
@@ -2951,15 +2977,16 @@ class NPUModelRunner(GPUModelRunner):
                 # graph mode. `blk_table_tensor` -1 to match mamba PAD_SLOT_ID
                 slot_mapping[num_tokens:num_tokens_padded].fill_(-1)
                 blk_table_tensor[num_reqs:num_reqs_padded].fill_(0)
-            if self.model_config.enable_return_routed_experts and kv_cache_gid == 0:
-                if self.routed_experts_initialized:
-                    # snapshot slot_mapping into a private device
-                    # buffer so the next ``_prepare_inputs`` does not
-                    # overwrite it while D2H is still pending.
-                    n = slot_mapping.shape[0]
-                    self.routed_experts_slot_mapping_device[:n].copy_(
-                        slot_mapping
-                    )
+            if (
+                self.routed_experts_initialized
+                and kv_cache_gid == self.routed_experts_attn_gid
+            ):
+                # Must use the FullAttention / MLA group, not gid 0.
+                # Kimi-K3 hybrid KV puts KDA/mamba first; scheduler reads
+                # routed experts via attn_gid block ids.
+                self.routed_experts_slot_mapping_device[:num_tokens].copy_(
+                    slot_mapping[:num_tokens]
+                )
             return blk_table_tensor, slot_mapping
 
         block_table_gid_0, slot_mapping_gid_0 = _get_block_table_and_slot_mapping(0)
@@ -3482,41 +3509,60 @@ class NPUModelRunner(GPUModelRunner):
                 if hasattr(self.drafter, "model") and hasattr(self.drafter.model, "compute_logits"):
                     return self.drafter.model.compute_logits(hidden_states[dummy_indices])
 
-            with set_ascend_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens_padded,
-                num_tokens_across_dp=num_tokens_across_dp,
-                in_profile_run=is_profile,
-                num_actual_tokens=num_tokens_padded,
-                aclgraph_runtime_mode=cudagraph_runtime_mode,
-                batch_descriptor=batch_desc,
-                model_instance=self.model,
-                has_sinks = self._has_sinks,
-                input_ids=input_ids,
-                eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
-            ):
-                outputs = self._model_forward(
-                    num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds
-                )
-            if self.use_aux_hidden_state_outputs:
-                hidden_states, _ = outputs
-            else:
-                hidden_states = outputs
-            dummy_compute_logits(hidden_states)
+            from vllm_ascend.ops.fused_moe.experts_selector import skip_routed_experts_capture
 
-            if self.drafter and not profile_cpp:
-                self.drafter.dummy_run(
+            # Dummy/profile must not write the routed-experts buffer or burn
+            # debug-log quota. Nested drafter.dummy_run is covered by the same flag.
+            if (
+                os.environ.get("REALTIME_EPLB_DEBUG", "0") == "1"
+                and self.realtime_eplb
+                and not is_profile
+            ):
+                logger.warning(
+                    "[rt_eplb] step kind=dummy dp=%s tp=%s tokens=%s padded=%s "
+                    "profile=%s dummy=1",
+                    self.parallel_config.data_parallel_rank,
+                    self.parallel_config.rank,
+                    int(num_tokens_unpadded),
+                    int(num_tokens_padded),
+                    bool(is_profile),
+                )
+            with skip_routed_experts_capture():
+                with set_ascend_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
                     num_tokens=num_tokens_padded,
-                    with_prefill=with_prefill,
-                    num_reqs=num_reqs_padded,
                     num_tokens_across_dp=num_tokens_across_dp,
+                    in_profile_run=is_profile,
+                    num_actual_tokens=num_tokens_padded,
                     aclgraph_runtime_mode=cudagraph_runtime_mode,
                     batch_descriptor=batch_desc,
-                    dummy_compute_logits=dummy_drafter_compute_logits,
-                    in_graph_capturing=not force_attention,
-                    is_profile=is_profile,
-                )
+                    model_instance=self.model,
+                    has_sinks = self._has_sinks,
+                    input_ids=input_ids,
+                    eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
+                ):
+                    outputs = self._model_forward(
+                        num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds
+                    )
+                if self.use_aux_hidden_state_outputs:
+                    hidden_states, _ = outputs
+                else:
+                    hidden_states = outputs
+                dummy_compute_logits(hidden_states)
+
+                if self.drafter and not profile_cpp:
+                    self.drafter.dummy_run(
+                        num_tokens=num_tokens_padded,
+                        with_prefill=with_prefill,
+                        num_reqs=num_reqs_padded,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        aclgraph_runtime_mode=cudagraph_runtime_mode,
+                        batch_descriptor=batch_desc,
+                        dummy_compute_logits=dummy_drafter_compute_logits,
+                        in_graph_capturing=not force_attention,
+                        is_profile=is_profile,
+                    )
             if is_profile and self.dynamic_eplb:
                 self.eplb_updator.adaptor.clear_all_moe_loads()
             if not is_profile and self.dynamic_eplb:
@@ -3785,13 +3831,36 @@ class NPUModelRunner(GPUModelRunner):
             self.init_routed_experts_capturer()
 
     def _bind_routed_experts_capturer(self, capturer=None) -> None:
-        # test_qwen3_moe_routing_replay
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+        from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+        from vllm_ascend.ops.fused_moe.experts_selector import (
+            set_global_routed_experts_capturer,
+        )
         from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
-        for module in self.compilation_config.static_forward_context.values():
-            if isinstance(module, AscendMoERunner):
+        set_global_routed_experts_capturer(capturer)
+        seen: set[int] = set()
+
+        def _bind_one(module) -> None:
+            mid = id(module)
+            if mid in seen:
+                return
+            seen.add(mid)
+            if isinstance(module, (AscendMoERunner, MoERunner)):
                 module._ascend_routed_experts_capturer = capturer
-                module.routed_experts._ascend_routed_experts_capturer = capturer
+                routed = getattr(module, "routed_experts", None)
+                if routed is not None:
+                    routed._ascend_routed_experts_capturer = capturer
+                    seen.add(id(routed))
+            elif isinstance(module, RoutedExperts):
+                module._ascend_routed_experts_capturer = capturer
+
+        for module in self.compilation_config.static_forward_context.values():
+            _bind_one(module)
+        model = getattr(self, "model", None)
+        if model is not None:
+            for module in model.modules():
+                _bind_one(module)
 
     def _align_memory(self, tensor: torch.Tensor, alignment: int) -> torch.Tensor:
         data_ptr = tensor.data_ptr()

@@ -70,12 +70,38 @@ def generate_global_placement(n_expert, ep_size, n_redundant, num_shared_experts
     return torch.tensor(groups, dtype=torch.int32)
 
 
+def generate_realtime_global_placement(n_expert: int, ep_size: int, n_redundant: int) -> torch.Tensor:
+    """Build UltraEP's fixed-master, one-redundant-slot-per-rank layout."""
+    if n_expert % ep_size != 0:
+        raise ValueError(f"realtime_eplb requires num_experts divisible by ep_size; got {n_expert=} {ep_size=}")
+    if n_redundant != ep_size:
+        raise ValueError(
+            "realtime_eplb v1 requires exactly one redundant slot per EP rank; "
+            f"got {n_redundant=} {ep_size=}"
+        )
+
+    masters_per_rank = n_expert // ep_size
+    placement = torch.empty((ep_size, masters_per_rank + 1), dtype=torch.int32)
+    for rank in range(ep_size):
+        start = rank * masters_per_rank
+        placement[rank, :masters_per_rank] = torch.arange(
+            start,
+            start + masters_per_rank,
+            dtype=torch.int32,
+        )
+        # The replica slot is overwritten before it is routed to. Loading a
+        # deterministic initial expert keeps every physical slot initialized.
+        placement[rank, masters_per_rank] = rank % n_expert
+    return placement
+
+
 def init_eplb_config(eplb_config, layer_id, moe_config, mix_placement=False, num_shared_experts=1, tp_size=None):
     expert_map_path = eplb_config.expert_map_path
     n_experts = moe_config.num_experts
     ep_size = moe_config.ep_size
     global_placement = None
-    eplb_enable = eplb_config.dynamic_eplb
+    realtime_eplb = bool(getattr(eplb_config, "realtime_eplb", False))
+    eplb_enable = eplb_config.dynamic_eplb or realtime_eplb
     n_redundant = eplb_config.num_redundant_experts if eplb_enable else 0
     num_shared_experts = num_shared_experts if mix_placement else 0
 
@@ -92,26 +118,43 @@ def init_eplb_config(eplb_config, layer_id, moe_config, mix_placement=False, num
         return None, expert_map, None, 0
 
     if global_placement is None:
-        global_placement = generate_global_placement(n_experts, ep_size, n_redundant, num_shared_experts)
+        if realtime_eplb:
+            if mix_placement:
+                raise ValueError("realtime_eplb v1 does not support mixed shared-expert placement")
+            global_placement = generate_realtime_global_placement(n_experts, ep_size, n_redundant)
+        else:
+            global_placement = generate_global_placement(n_experts, ep_size, n_redundant, num_shared_experts)
         if mix_placement:
             n_redundant += ep_size - 1
     global_expert_map = []
     for rankid in range(ep_size):
         expert_map = torch.full((n_experts,), -1, dtype=torch.int32)
         local_placement = global_placement[rankid]
-        expert_map[local_placement] = torch.arange(local_placement.shape[0], dtype=torch.int32)
+        if realtime_eplb:
+            master_placement = local_placement[:-1]
+            expert_map[master_placement] = torch.arange(master_placement.shape[0], dtype=torch.int32)
+        else:
+            expert_map[local_placement] = torch.arange(local_placement.shape[0], dtype=torch.int32)
         global_expert_map.append(expert_map)
         if rankid == moe_config.ep_rank:
             local_expert_map = expert_map
-    log2phy = (
-        generate_log2phy_map(
-            global_expert_map,
-            moe_config.ep_rank,
-            tp_size=int(tp_size) if tp_size is not None else None,
+    if realtime_eplb:
+        masters_per_rank = n_experts // ep_size
+        logical = torch.arange(n_experts, dtype=torch.int32)
+        log2phy = (
+            torch.div(logical, masters_per_rank, rounding_mode="floor") * (masters_per_rank + 1)
+            + torch.remainder(logical, masters_per_rank)
         ).npu()
-        if eplb_enable
-        else None
-    )
+    else:
+        log2phy = (
+            generate_log2phy_map(
+                global_expert_map,
+                moe_config.ep_rank,
+                tp_size=int(tp_size) if tp_size is not None else None,
+            ).npu()
+            if eplb_enable
+            else None
+        )
 
     return torch.stack(global_expert_map), local_expert_map, log2phy, n_redundant
 

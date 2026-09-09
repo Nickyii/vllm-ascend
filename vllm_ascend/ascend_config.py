@@ -153,6 +153,11 @@ class AscendConfig:
             ascend_envs.VLLM_ASCEND_ENABLE_FUSED_MC2,
         )
         assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"
+        if self.eplb_config.realtime_eplb:
+            if self.enable_fused_mc2:
+                raise ValueError("realtime_eplb v1 requires enable_fused_mc2=0")
+            if not vllm_config.model_config.enforce_eager:
+                raise ValueError("realtime_eplb v1 requires --enforce-eager")
         model_architectures = getattr(vllm_config.model_config, "architectures", None) or []
         assert not (
             self.enable_fused_mc2 == 1
@@ -790,6 +795,7 @@ class EplbConfig:
 
     _defaults = {
         "dynamic_eplb": False,
+        "realtime_eplb": False,
         "expert_map_path": None,
         "expert_heat_collection_interval": 600,
         "algorithm_execution_interval": 50,
@@ -797,6 +803,10 @@ class EplbConfig:
         "num_redundant_experts": 0,
         "eplb_policy_type": 2,
         "eplb_heat_collection_stage": "all",
+        "realtime_balance_threshold": 1.1,
+        "realtime_min_tokens_per_replica": 1024,
+        "realtime_log_interval": 0,
+        "realtime_cpp_solve": False,
     }
 
     def __init__(self, user_config: dict | None = None):
@@ -818,6 +828,10 @@ class EplbConfig:
         raise AttributeError(f"Config has no attribute '{key}'")
 
     def _validate_config(self):
+        if self.realtime_eplb and self.dynamic_eplb:
+            raise ValueError("realtime_eplb and dynamic_eplb are mutually exclusive")
+        if self.realtime_eplb and self.expert_map_path is not None:
+            raise ValueError("realtime_eplb cannot be combined with expert_map_path")
         if self.expert_map_path is not None:
             logger.info("The expert_map is %s", self.expert_map_path)
             if self.expert_map_path[-5:] != ".json":
@@ -830,7 +844,13 @@ class EplbConfig:
                 raise TypeError("The expert_map_record_path is not json.")
             dirname = os.path.dirname(self.expert_map_record_path)
             os.makedirs(dirname, exist_ok=True)
-        for key in ["expert_heat_collection_interval", "algorithm_execution_interval", "num_redundant_experts"]:
+        for key in [
+            "expert_heat_collection_interval",
+            "algorithm_execution_interval",
+            "num_redundant_experts",
+            "realtime_min_tokens_per_replica",
+            "realtime_log_interval",
+        ]:
             if not isinstance(self.config[key], int):
                 raise TypeError(f"{key} must be an integer")
             if self.config[key] < 0:  # type: ignore
@@ -844,8 +864,24 @@ class EplbConfig:
             ), "The environment variable DYNAMIC_EPLB or EXPERT_MAP_RECORD of the EPLB must be set to true."
         if self.eplb_heat_collection_stage not in ["all", "prefill", "decode"]:
             raise ValueError('eplb_heat_collection_stage must be one of ["all", "prefill", "decode"]')
+        if not isinstance(self.realtime_balance_threshold, (int, float)):
+            raise TypeError("realtime_balance_threshold must be a number")
+        if self.realtime_balance_threshold < 1.0:
+            raise ValueError("realtime_balance_threshold must be >= 1.0")
+        if self.realtime_eplb and self.num_redundant_experts <= 0:
+            raise ValueError("realtime_eplb requires num_redundant_experts > 0")
+        if self.realtime_min_tokens_per_replica < 1:
+            raise ValueError("realtime_min_tokens_per_replica must be >= 1")
+        if self.realtime_log_interval < 0:
+            raise ValueError("realtime_log_interval must be >= 0")
+        if isinstance(self.config["realtime_cpp_solve"], int):
+            self.config["realtime_cpp_solve"] = bool(self.config["realtime_cpp_solve"])
+        if not isinstance(self.config["realtime_cpp_solve"], bool):
+            raise TypeError("realtime_cpp_solve must be a boolean")
 
         logger.info("Dynamic EPLB is %s", self.config["dynamic_eplb"])
+        logger.info("Realtime EPLB is %s", self.config["realtime_eplb"])
+        logger.info("Realtime EPLB C++ solve is %s", self.config["realtime_cpp_solve"])
         logger.info("The number of redundant experts is %s", self.config["num_redundant_experts"])
 
 

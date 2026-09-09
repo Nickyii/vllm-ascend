@@ -66,6 +66,8 @@ class NPUModelRunner(GPUModelRunner):
         # - Dynamic EPLB
         if self.ascend_config.eplb_config.dynamic_eplb:
             raise NotImplementedError("dynamic_eplb is not supported by Ascend NPU model runner v2.")
+        if self.ascend_config.eplb_config.realtime_eplb:
+            raise NotImplementedError("realtime_eplb v1 requires the Ascend NPU model runner v1.")
 
         with torch_cuda_wrapper():
             super().__init__(vllm_config, device)

@@ -111,6 +111,7 @@ def set_ascend_forward_context(
     has_sinks=False,
     input_ids=None,
     eplb_heat_collection_status: bool = False,
+    realtime_eplb_prefill_mask: torch.Tensor | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -217,6 +218,7 @@ def set_ascend_forward_context(
         forward_context.max_tokens_across_pcp = max_tokens_across_pcp
 
         forward_context.eplb_heat_collection_status = eplb_heat_collection_status
+        forward_context.realtime_eplb_prefill_mask = realtime_eplb_prefill_mask
 
         if num_tokens is not None:
             if num_actual_tokens is None:
@@ -432,6 +434,7 @@ class _ExtraForwardContextProxy:
         "padded_num_tokens",
         "sinks",
         "eplb_heat_collection_status",
+        "realtime_eplb_prefill_mask",
     )
 
     def check_extra_attr(self, name: str):

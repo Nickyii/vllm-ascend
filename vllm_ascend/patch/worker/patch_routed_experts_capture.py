@@ -53,13 +53,11 @@ def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
       - ``n == ceil(token_num_per_dp / tp_size)`` (SP + modular-kernel
         path): tokens were split along dim=0 across the TP group by
         ``_sequence_parallel_context``
-        (``moe_runner_base.py:_sequence_parallel_context``), so each
-        TP rank only sees its shard. We all-gather along dim=0 to
-        reconstruct this DP rank's full routing tensor. SP pads with
-        ceil-div (see ``_compute_sp_num_tokens`` in
-        ``forward_context.py``), so the gathered tensor may contain a
-        few trailing padding rows which are trimmed by the downstream
-        ``[:token_num_per_dp]`` slice.
+        We all-gather along dim=0 to reconstruct this DP rank's full
+        routing tensor. ALLTOALL prepare pads to a TP multiple before
+        splitting, so the gathered tensor is that padded length and the
+        trailing pad rows are trimmed by ``[:token_num_per_dp]``. MC2
+        still uses ceil-div padding.
 
     Args:
         layer_id: The layer index.
@@ -148,12 +146,16 @@ def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
             # but we fires all2all scenario first.
             # the result will be the same.
             # all2all scenario in vllm-ascend.
+            # fused_moe prepare_finalize pads to a multiple of TP and then
+            # tensor_splits evenly, so every rank's local shard is
+            # padded_token_num / tp_size. Gathering into the unpadded length
+            # makes the last rank's slot short (751 -> TP15 46 vs local 47)
+            # and HCCL AllGatherV fails.
             if _EXTRA_CTX.moe_comm_type == MoECommType.ALLTOALL:
-                gather_topk_ids_shape = (
-                    (token_num_per_dp, topk_ids.shape[1])
-                    if token_num_per_dp >= self.tp_size
-                    else (self.tp_size, topk_ids.shape[1])
-                )
+                padded_token_num = token_num_per_dp + (-token_num_per_dp) % self.tp_size
+                if padded_token_num == 0:
+                    padded_token_num = self.tp_size
+                gather_topk_ids_shape = (padded_token_num, topk_ids.shape[1])
             # mc2 scenario in vllm-ascend
             else:
                 gather_topk_ids_shape = (n * self.tp_size, topk_ids.shape[1])

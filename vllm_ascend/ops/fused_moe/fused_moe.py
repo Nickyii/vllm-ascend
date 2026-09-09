@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 # ruff: noqa: E501
+import os
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field
@@ -42,10 +43,16 @@ from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.activation import AscendSituAndMul, SituActivationConfig
-from vllm_ascend.ops.fused_moe.experts_selector import select_experts, zero_experts_compute
+from vllm_ascend.ops.fused_moe.experts_selector import (
+    maybe_capture_routed_experts,
+    select_experts,
+    zero_experts_compute,
+)
 from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_runtime_args import build_fused_experts_input
 from vllm_ascend.quantization.methods.base import get_moe_num_logical_experts
+from vllm_ascend.quantization.methods.w4a8 import AscendW4A8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
@@ -54,6 +61,13 @@ from vllm_ascend.utils import (
     shared_expert_dp_enabled,
     shared_experts_calculation_stream,
 )
+
+
+def _linear_uses_quant_method(linear: torch.nn.Module, method_type: type) -> bool:
+    """Check a linear's concrete scheme, unwrapping AscendLinearMethod."""
+    quant_method = getattr(linear, "quant_method", None)
+    quant_method = getattr(quant_method, "quant_method", quant_method)
+    return isinstance(quant_method, method_type)
 
 
 def get_compressed_expert_map(expert_map: torch.Tensor) -> str:
@@ -106,6 +120,7 @@ def make_eplb_placement_config(eplb_config, num_redundant_experts: int) -> Simpl
     return SimpleNamespace(
         expert_map_path=eplb_config.expert_map_path,
         dynamic_eplb=eplb_config.dynamic_eplb,
+        realtime_eplb=bool(getattr(eplb_config, "realtime_eplb", False)),
         num_redundant_experts=num_redundant_experts,
     )
 
@@ -210,16 +225,6 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             tid2eid=self.tid2eid,
             input_ids=input_ids,
         )
-        try:
-            _vllm_config = get_current_vllm_config()
-        except AssertionError:
-            _vllm_config = None
-        model_config = None if _vllm_config is None else _vllm_config.model_config
-        if model_config is not None and model_config.enable_return_routed_experts:
-            capturer = getattr(layer, "_ascend_routed_experts_capturer", None)
-            if capturer is not None:
-                capturer.capture(layer_id=layer.layer_id, topk_ids=topk_ids)
-
         if zero_expert_num > 0 and zero_expert_type is not None:
             topk_ids, topk_weights, zero_expert_result = zero_experts_compute(
                 expert_indices=topk_ids,
@@ -232,10 +237,13 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         topk_weights = topk_weights.to(x.dtype)
         # this is a naive implementation for experts load balance so as
         # to avoid accumulating too much tokens on a single rank.
-        # currently it is only activated when doing profile runs.
+        # currently it is only activated when doing profile runs, or when
+        # VLLM_ASCEND_FORCE_LOAD_BALANCE=1.
         if enable_force_load_balance:
             random_matrix = torch.rand(topk_ids.size(0), num_logical_experts, device=topk_ids.device)
             topk_ids = torch.argsort(random_matrix, dim=1)[:, : topk_ids.size(1)].to(topk_ids.dtype)
+
+        maybe_capture_routed_experts(layer, topk_ids)
 
         if getattr(layer, "swigluoai_uninterleave", False):
             activation = "swigluoai_uninterleave"
@@ -454,6 +462,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # which maps logical expert IDs to the local physical slots.
 
         self.dynamic_eplb = eplb_config.dynamic_eplb and (self.log2phy is not None)
+        self.realtime_eplb = eplb_config.realtime_eplb
+        if self.realtime_eplb:
+            if allocated_redundancy != moe_config.ep_size:
+                raise ValueError(
+                    "realtime_eplb v1 requires exactly one redundant slot per EP rank: "
+                    f"allocated_redundancy={allocated_redundancy}, ep_size={moe_config.ep_size}"
+                )
+            if local_num_experts != placement_moe_config.num_experts // moe_config.ep_size + 1:
+                raise ValueError(
+                    "realtime_eplb requires fixed masters plus one local replica slot; "
+                    f"got local_num_experts={local_num_experts}"
+                )
         self.multi_stage = False
         self.moe_load = torch.zeros(local_num_experts, dtype=torch.int64).npu()
         # Only FlashLB consumes a time series of expert loads. Other EPLB
@@ -668,10 +688,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             moe_layer_index = forward_context.moe_layer_index % (len(forward_context.all_moe_layers))
             forward_context.moe_layer_index = moe_layer_index
 
-        # Load balancing for token distribution among experts in dummy_run
-        # TODO: The community only considers load balancing when DP > 1.
-        # This approach may overlook some extreme scenarios.
-        enable_force_load_balance = _EXTRA_CTX.in_profile_run
+        # Load balancing for token distribution among experts in dummy_run.
+        # VLLM_ASCEND_FORCE_LOAD_BALANCE=1 also randomizes topk during real
+        # serving (oracle EP balance; quality is not meaningful).
+        enable_force_load_balance = _EXTRA_CTX.in_profile_run or os.environ.get(
+            "VLLM_ASCEND_FORCE_LOAD_BALANCE", "0"
+        ) == "1"
 
         lora_context = getattr(self.routed_experts, "_ascend_moe_lora_context", None)
         if lora_context is not None:
@@ -781,29 +803,56 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self._shared_experts.down_proj, "weight_scale"
             )
             shared_uses_situ = isinstance(self._shared_experts.act_fn, AscendSituAndMul)
-            if has_quantized_shared and self.quant_type in (QuantType.W8A8, QuantType.W4A8):
+            # Per-channel W4A8 shared-expert Linear methods expose floating-
+            # point scales after converting INT4 weights to the single-expert
+            # GMM layout. Reuse those methods with already-quantized
+            # activations, avoiding the incompatible QuantMatmul WeightNZ ABI.
+            shared_is_w4a8 = all(
+                _linear_uses_quant_method(proj, AscendW4A8DynamicLinearMethod)
+                for proj in (self._shared_experts.gate_up_proj, self._shared_experts.down_proj)
+            )
+            shared_is_w8a8 = all(
+                _linear_uses_quant_method(proj, AscendW8A8DynamicLinearMethod)
+                for proj in (self._shared_experts.gate_up_proj, self._shared_experts.down_proj)
+            )
+            has_per_channel_w4a8_situ_shared = (
+                shared_is_w4a8
+                and shared_uses_situ
+                and all(
+                    hasattr(proj, "weight_scale_fp32")
+                    for proj in (self._shared_experts.gate_up_proj, self._shared_experts.down_proj)
+                )
+            )
+            if has_quantized_shared and (shared_is_w8a8 or has_per_channel_w4a8_situ_shared):
                 original_dtype = hidden_states.dtype
                 # Execute dynamic quant concurrently with MoE gate.
                 quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
                 # Execute the gate projection and activation concurrently with the
                 # dispatch communication.
                 maybe_wait_event(fused_moe_evts.after_routed_experts)
-                hidden_states = torch_npu.npu_quant_matmul(
-                    quantized_x,
-                    self._shared_experts.gate_up_proj.weight,
-                    self._shared_experts.gate_up_proj.weight_scale,
-                    pertoken_scale=None,
-                    bias=None,
-                    output_dtype=torch.int32,
-                )
+                if has_per_channel_w4a8_situ_shared:
+                    hidden_states = self._shared_experts.gate_up_proj((quantized_x, pertoken_scale))[0]
+                else:
+                    hidden_states = torch_npu.npu_quant_matmul(
+                        quantized_x,
+                        self._shared_experts.gate_up_proj.weight,
+                        self._shared_experts.gate_up_proj.weight_scale,
+                        pertoken_scale=None,
+                        bias=None,
+                        output_dtype=torch.int32,
+                    )
                 # Execute activation concurrently with gmm2.
 
                 maybe_wait_event(fused_moe_evts.before_gmm2)
                 if shared_uses_situ:
                     quantized_x, swiglu_out_scale = torch.ops._C_ascend.dequant_situ_quant(
                         x=hidden_states,
-                        weight_scale=self._shared_experts.gate_up_proj.weight_scale_fp32,
-                        activation_scale=pertoken_scale,
+                        weight_scale=(
+                            None
+                            if has_per_channel_w4a8_situ_shared
+                            else self._shared_experts.gate_up_proj.weight_scale_fp32
+                        ),
+                        activation_scale=None if has_per_channel_w4a8_situ_shared else pertoken_scale,
                         bias=None,
                         quant_scale=None,
                         quant_offset=None,
@@ -832,14 +881,17 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # Execute the down projection concurrently with the combine
                 # communication.
                 maybe_wait_event(fused_moe_evts.before_combine)
-                shared_out = torch_npu.npu_quant_matmul(
-                    quantized_x,
-                    self._shared_experts.down_proj.weight,
-                    self._shared_experts.down_proj.weight_scale,
-                    pertoken_scale=swiglu_out_scale,
-                    bias=None,
-                    output_dtype=original_dtype,
-                )
+                if has_per_channel_w4a8_situ_shared:
+                    shared_out = self._shared_experts.down_proj((quantized_x, swiglu_out_scale))[0]
+                else:
+                    shared_out = torch_npu.npu_quant_matmul(
+                        quantized_x,
+                        self._shared_experts.down_proj.weight,
+                        self._shared_experts.down_proj.weight_scale,
+                        pertoken_scale=swiglu_out_scale,
+                        bias=None,
+                        output_dtype=original_dtype,
+                    )
             elif has_quantized_shared and self.quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
                 original_dtype = hidden_states.dtype
                 # Execute dynamic quant concurrently with MoE gate.
@@ -878,6 +930,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 maybe_wait_event(fused_moe_evts.before_combine)
                 shared_out = self._shared_experts.down_proj((quantized_x, swiglu_out_scale))[0]
             else:
+                # Per-group W4A8 shared experts use this path. Per-channel
+                # W4A8 shared experts take the fused branch above.
                 # Execute the gate projection and activation concurrently with the
                 # dispatch communication.
                 maybe_wait_event(fused_moe_evts.before_dispatch)

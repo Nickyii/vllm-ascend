@@ -225,6 +225,13 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             key=lambda x: not isinstance(x[0], FullAttentionSpec),
         )
 
+        # Dense reference group for connector prefix lookup (upstream
+        # HybridKVCacheCoordinator.verify_and_split_kv_cache_groups).
+        first_spec, first_group_ids, _ = self.attention_groups[0]
+        self.full_attention_group_id: int | None = (
+            first_group_ids[0] if isinstance(first_spec, FullAttentionSpec) else None
+        )
+
         # Attention-group indices (into ``self.attention_groups``) that
         # contain at least one EAGLE/MTP KV cache group.
         self.eagle_attn_group_indices: set[int] = {

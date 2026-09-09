@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+from contextlib import contextmanager
 from collections.abc import Callable
 
 import torch
@@ -21,9 +22,78 @@ import torch.nn.functional as F
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
 
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ascend_forward_context import MoECommType, _EXTRA_CTX
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import split_tensor_along_first_dim
+
+# One capturer per worker process. W4A8 apply() receives RoutedExperts, which
+# may not be the same object that static_forward_context bind walked.
+_GLOBAL_ROUTED_EXPERTS_CAPTURER = None
+_SKIP_CAPTURE = False
+
+
+@contextmanager
+def skip_routed_experts_capture():
+    """Disable capture for profile / dummy_run (and nested draft dummy)."""
+    global _SKIP_CAPTURE
+    prev = _SKIP_CAPTURE
+    _SKIP_CAPTURE = True
+    try:
+        yield
+    finally:
+        _SKIP_CAPTURE = prev
+
+
+def _should_skip_capture() -> bool:
+    if _SKIP_CAPTURE:
+        return True
+    try:
+        if bool(getattr(_EXTRA_CTX, "in_profile_run", False)):
+            return True
+        if bool(getattr(_EXTRA_CTX, "is_draft_model", False)):
+            return True
+    except Exception:
+        pass
+    try:
+        ctx = get_forward_context()
+        if bool(getattr(ctx, "in_profile_run", False)):
+            return True
+        if bool(getattr(ctx, "is_draft_model", False)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def set_global_routed_experts_capturer(capturer) -> None:
+    global _GLOBAL_ROUTED_EXPERTS_CAPTURER
+    _GLOBAL_ROUTED_EXPERTS_CAPTURER = capturer
+
+
+def maybe_capture_routed_experts(layer: torch.nn.Module, topk_ids: torch.Tensor) -> None:
+    """Record topk expert ids for the target model only. Dummy/profile/draft are no-ops."""
+    if _should_skip_capture():
+        return
+
+    capturer = getattr(layer, "_ascend_routed_experts_capturer", None)
+    if capturer is None:
+        capturer = _GLOBAL_ROUTED_EXPERTS_CAPTURER
+    if capturer is None:
+        return
+
+    layer_id = getattr(layer, "layer_id", None)
+    if layer_id is None:
+        name = getattr(layer, "layer_name", None)
+        if name:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            try:
+                layer_id = extract_layer_index(name)
+            except Exception:
+                return
+    if layer_id is None:
+        return
+    capturer.capture(layer_id=int(layer_id), topk_ids=topk_ids)
 
 
 def select_experts(

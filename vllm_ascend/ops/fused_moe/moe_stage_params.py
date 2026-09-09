@@ -40,6 +40,9 @@ class MoERoutingParams:
     mc2_mask: torch.Tensor | None
     apply_router_weight_on_input: bool
     log2phy: torch.Tensor | None = None
+    # Optional per-route physical IDs. Unlike log2phy, this can split routes
+    # for one logical expert across multiple replicas in the same forward.
+    physical_topk_ids: torch.Tensor | None = None
     # Precomputed activation scales from prepare stage for quantized dispatch.
     pertoken_scale: torch.Tensor | None = None
 

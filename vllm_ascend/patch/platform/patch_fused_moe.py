@@ -65,7 +65,7 @@ def _ascend_FusedMoE(*args, runner_cls=None, runner_args=None, **kwargs):
     # constructed. Propagate Ascend EPLB capacity into the upstream factory so
     # redundant expert slots are present when weights are created and loaded.
     eplb_config = get_ascend_config().eplb_config
-    if eplb_config.dynamic_eplb or eplb_config.expert_map_path is not None:
+    if eplb_config.dynamic_eplb or eplb_config.realtime_eplb or eplb_config.expert_map_path is not None:
         configured_redundancy = eplb_config.num_redundant_experts
         upstream_redundancy = kwargs.get("num_redundant_experts", 0)
         if configured_redundancy and upstream_redundancy not in (0, configured_redundancy):

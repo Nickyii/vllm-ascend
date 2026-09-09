@@ -159,6 +159,56 @@ class TestRoutedExpertsCapturerCapture:
     @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.get_forward_context")
     @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.get_tp_group")
     @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.dist")
+    def test_sp_all2all_padded_unaligned_tokens(
+        self,
+        mock_dist,
+        mock_get_tp_group,
+        mock_get_ctx,
+        mock_get_ctx1,
+    ):
+        """ALLTOALL prepare pads to a TP multiple; capture gather must match."""
+        capturer = self._create_mock_capturer(dp_rank=0, tp_size=2)
+        dp_metadata = self._create_mock_dp_metadata([5])
+        ctx = self._create_mock_forward_context(dp_metadata=dp_metadata)
+        mock_get_ctx.return_value = ctx
+
+        mock_tp_group = MagicMock()
+        mock_get_tp_group.return_value = mock_tp_group
+        mock_tp_group.device_group = MagicMock()
+
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+
+        original_comm_type = getattr(_EXTRA_CTX, "moe_comm_type", None)
+        _EXTRA_CTX.moe_comm_type = MoECommType.ALLTOALL
+
+        try:
+            # Local shard after pad(5 -> 6) / tp=2.
+            topk_ids = torch.arange(3 * 2).view(3, 2).to(torch.int32)
+
+            def mock_all_gather_impl(output_list, input_tensor, device_group):
+                assert len(output_list) == 2
+                assert output_list[0].shape[0] == 3
+                assert output_list[1].shape[0] == 3
+                output_list[0].copy_(input_tensor)
+                output_list[1].copy_(input_tensor + 100)
+
+            mock_dist.all_gather = mock_all_gather_impl
+
+            capture(capturer, layer_id=0, topk_ids=topk_ids)
+
+            actual = capturer.device_buffer[:5, 0, :]
+            assert actual.shape[0] == 5
+            torch.testing.assert_close(actual[:3], topk_ids)
+        finally:
+            if original_comm_type is not None:
+                _EXTRA_CTX.moe_comm_type = original_comm_type
+            else:
+                delattr(_EXTRA_CTX, "moe_comm_type")
+
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.get_forward_context")
+    @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.get_tp_group")
+    @patch("vllm_ascend.patch.worker.patch_routed_experts_capture.dist")
     def test_sp_modular_kernel_mc2(
         self,
         mock_dist,

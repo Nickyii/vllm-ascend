@@ -22,13 +22,14 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, _MEGA_MOE_SUPPORTED, MoECommType
+from vllm_ascend.eplb.realtime_eplb import RealtimeEplbManager
 from vllm_ascend.distributed.parallel_state import get_mc2_group
-from vllm_ascend.ops.fused_moe.experts_selector import select_experts
+from vllm_ascend.ops.fused_moe.experts_selector import maybe_capture_routed_experts, select_experts
 from vllm_ascend.ops.fused_moe.moe_runtime_args import build_fused_experts_input
 from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD, maybe_trans_nz
 
@@ -49,7 +50,8 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
     The names below use ``linear`` as the checkpoint prefix of a linear layer,
     ``input_size`` as the logical input dimension, ``output_size`` as the
     logical output dimension, and ``group_size`` as the number of input
-    channels per weight quantization group.
+    channels per weight quantization group. A ``group_size`` of ``0`` selects
+    per-channel weight quantization.
 
     For ``quant_version != "1.0.0"``, the original linear weights are:
 
@@ -57,10 +59,11 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
       Each int8 element stores one 4-bit weight value.
     - ``linear.weight_scale``: ``params_dtype``, ``[output_size, 1]``.
     - ``linear.weight_offset``: ``params_dtype``, ``[output_size, 1]``.
-    - ``linear.weight_scale_second``: ``params_dtype``,
+    - For per-group quantization, ``linear.weight_scale_second`` and
+      ``linear.weight_offset_second`` have shape
       ``[output_size, input_size // group_size]``.
-    - ``linear.weight_offset_second``: ``torch.int64``,
-      ``[output_size, input_size // group_size]``.
+    - For per-channel quantization, ``weight_scale`` and ``weight_offset``
+      are the only scale tensors; no second-level tensors are present.
 
     For ``quant_version == "1.0.0"``, the original linear weights are:
 
@@ -69,10 +72,10 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
       dimension.
     - ``linear.weight_scale``: ``params_dtype``, ``[output_size, 1]``.
     - ``linear.weight_offset``: ``params_dtype``, ``[output_size, 1]``.
-    - ``linear.weight_scale_second``: ``params_dtype``,
-      ``[output_size, input_size // group_size]``.
-    - ``linear.weight_offset_second``: ``torch.int64``,
-      ``[output_size, input_size // group_size]``.
+    - For per-group quantization, ``linear.weight_scale_second`` and
+      ``linear.weight_offset_second`` have shape
+      ``[output_size, input_size // group_size]``. Per-channel quantization
+      does not store second-level scale or offset tensors.
     - ``linear.scale_bias``: ``torch.float32``, ``[output_size, 1]`` for
       column-parallel linear layers and ``[output_size, 16]`` for
       row-parallel linear layers.
@@ -84,11 +87,18 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
     already packed as int4 pairs in int8 storage and are reinterpreted as int32
     by grouping four int8 values.
 
-    After processing, ``torch_npu.npu_weight_quant_batchmatmul`` is called with
-    ``weight`` as ``torch.int32`` in the operator-required packed layout
-    with shape ``[input_size, output_size // 8]`` and
-    ``antiquant_scale`` as ``weight_scale * weight_scale_second`` converted to
-    ``x.dtype`` with shape ``[input_size // group_size, output_size]``.
+    Per-group linear weights use ``torch_npu.npu_weight_quant_batchmatmul``.
+    Generic per-channel linear weights use ``torch_npu.npu_quant_matmul``.
+    Per-channel W4A8 shared experts use a grouped-matmul path: activations are
+    dynamically quantized to int8, packed int4 weights are converted to NZ,
+    and the projection is evaluated as a single expert by
+    ``torch_npu.npu_grouped_matmul``. This avoids silently degrading shared
+    experts to W4A16.
+
+    The generic linear operators consume ``weight`` as ``torch.int32`` with
+    shape ``[input_size, output_size // 8]``. The shared-expert grouped
+    operator consumes a leading singleton expert dimension, with shape
+    ``[1, input_size, output_size // 8]``.
     """
 
     def __init__(self):
@@ -98,10 +108,52 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
         )
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 256)
+        self.is_per_channel_weight = self.group_size == 0
         quant_version = vllm_config.quant_config.quant_description.get("version", "0")
         self.new_quant_version = quant_version == "1.0.0"
+        self._use_shared_expert_grouped_matmul = False
 
         self.tp_size = get_tensor_model_parallel_world_size()
+
+    def enable_shared_expert_grouped_matmul(self) -> None:
+        """Select the single-expert GMM ABI for a shared projection.
+
+        Model selection belongs to the quantization config layer. This method
+        only validates and records operator capabilities on this scheme
+        instance, so any model with a per-channel W4A8 shared expert can use
+        the same execution path.
+        """
+        if not self.is_per_channel_weight:
+            raise ValueError("shared-expert grouped matmul requires per-channel W4A8 weights")
+        self._use_shared_expert_grouped_matmul = True
+
+    def _local_scale_bias(self, layer: torch.nn.Module, tp_rank: int | None = None) -> torch.Tensor:
+        """Combine the offline scale-bias shards owned by this projection.
+
+        ModelSlim stores row-parallel ``scale_bias`` with 16 columns, one for
+        each offline input shard.  A runtime TP rank may own more than one of
+        those shards (all 16 when shared-expert DP disables TP), so selecting a
+        single column is only correct for TP16.
+        """
+        scale_bias = layer.scale_bias
+        if scale_bias.dim() != 2:
+            return scale_bias
+        if scale_bias.shape[1] == 1:
+            return scale_bias.flatten()
+
+        tp_size = getattr(layer, "tp_size", self.tp_size)
+        rank = getattr(layer, "tp_rank", tp_rank if tp_rank is not None else 0)
+        num_offline_shards = scale_bias.shape[1]
+        if tp_size <= 0 or num_offline_shards % tp_size != 0:
+            raise ValueError(
+                f"scale_bias width {num_offline_shards} must be divisible by the projection TP size {tp_size}"
+            )
+        if rank < 0 or rank >= tp_size:
+            raise ValueError(f"tp_rank {rank} exceeds projection TP size {tp_size}")
+
+        shards_per_rank = num_offline_shards // tp_size
+        start = rank * shards_per_rank
+        return scale_bias[:, start : start + shards_per_rank].sum(dim=1)
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         """Create weight parameters.
@@ -132,10 +184,13 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
         params_dict = {}
         params_dict["weight_scale"] = torch.empty(output_size, 1, dtype=params_dtype)
         params_dict["weight_offset"] = torch.empty(output_size, 1, dtype=params_dtype)
-        params_dict["weight_scale_second"] = torch.empty(output_size, input_size // self.group_size, dtype=params_dtype)
-        params_dict["weight_offset_second"] = torch.empty(
-            output_size, input_size // self.group_size, dtype=params_dtype
-        )
+        if not self.is_per_channel_weight:
+            params_dict["weight_scale_second"] = torch.empty(
+                output_size, input_size // self.group_size, dtype=params_dtype
+            )
+            params_dict["weight_offset_second"] = torch.empty(
+                output_size, input_size // self.group_size, dtype=params_dtype
+            )
 
         # NOTE: In w4a8 quantization implementation,
         #       for down_proj and o_proj(layer_type == "row") scale_bias shape is [output_size, 16],
@@ -183,11 +238,73 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         bias: torch.Tensor | None = None,
         tp_rank: int | None = None,
     ) -> torch.Tensor:
-        # NOTE: activation `x` is not quantized
+        if self.is_per_channel_weight:
+            if self._use_shared_expert_grouped_matmul:
+                # QuantMatmul cannot consume the A3 per-channel INT4 WeightNZ
+                # representation. Model this projection as one grouped expert
+                # instead, which keeps both the int8 activation and int4 weight.
+                if isinstance(x, tuple):
+                    quantized_x, pertoken_scale = x
+                    input_shape = quantized_x.shape
+                    output_dtype = torch.bfloat16
+                else:
+                    input_shape = x.shape
+                    x_2d = x.reshape(-1, input_shape[-1])
+                    quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x_2d)
+                    output_dtype = x.dtype
+                # Construct the single-group token count directly on the
+                # device. ``torch.tensor([count], device=x.device)`` performs
+                # a synchronous host-to-device copy, which is forbidden while
+                # ACL Graph is capturing in GLOBAL mode.
+                group_list = torch.full(
+                    (1,),
+                    quantized_x.shape[0],
+                    dtype=torch.int64,
+                    device=quantized_x.device,
+                )
+
+                scale_bias = self._local_scale_bias(layer, tp_rank)
+
+                output = torch_npu.npu_grouped_matmul(
+                    x=[quantized_x],
+                    weight=[layer.weight],
+                    scale=[layer.weight_scale.reshape(1, 1, -1)],
+                    bias=[scale_bias.reshape(1, -1)],
+                    per_token_scale=[pertoken_scale],
+                    split_item=2,
+                    group_list=group_list,
+                    group_type=0,
+                    group_list_type=1,
+                    output_dtype=output_dtype,
+                )[0]
+                if bias is not None:
+                    output = output + bias
+                return output.reshape(*input_shape[:-1], output.shape[-1])
+            if isinstance(x, tuple):
+                raise TypeError("pre-quantized input requires shared-expert grouped matmul")
+            quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
+            need_unsqueeze = pertoken_scale.dim() == 2
+            if need_unsqueeze:
+                quantized_x = quantized_x.squeeze(dim=1)
+                pertoken_scale = pertoken_scale.squeeze(dim=1)
+
+            output = torch_npu.npu_quant_matmul(
+                quantized_x,
+                layer.weight,
+                layer.weight_scale,
+                pertoken_scale=pertoken_scale,
+                bias=bias,
+                output_dtype=x.dtype,
+            )
+            return output.unsqueeze(dim=1) if need_unsqueeze else output
+
+        # Per-group INT4 weights use the weight-only quantized operator.
+        if isinstance(x, tuple):
+            raise TypeError("pre-quantized input is not supported for per-group W4A8 weights")
         return torch_npu.npu_weight_quant_batchmatmul(
             x,
             layer.weight,
@@ -197,15 +314,48 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
-        layer.weight.data = maybe_trans_nz(layer.weight.data)
-        layer.weight_scale.data = layer.weight_scale.data.flatten().to(torch.float32)
+        layer.weight_scale.data = layer.weight_scale.data.flatten()
         layer.weight_offset.data = layer.weight_offset.data.flatten()
-        layer.weight_scale_second.data, scale_bias = self.process_scale_second(
-            layer.weight.data,
-            layer.weight_scale.data,
-            layer.weight_scale_second.data.transpose(0, 1).contiguous(),
-            is_new_quant=self.new_quant_version,
-        )
+
+        if self._use_shared_expert_grouped_matmul:
+            if not self.new_quant_version:
+                raise ValueError("shared-expert grouped matmul requires W4A8 quantization version 1.0.0")
+
+            # Preserve the floating-point scale for the fused SiTU path, then
+            # bit-cast it to the int64 representation required by grouped
+            # matmul. Each int64 element stores one FP32 scale bit pattern.
+            layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
+            scale_np = layer.weight_scale_fp32.contiguous().cpu().numpy()
+            scale_np.dtype = np.uint32
+            layer.weight_scale.data = torch.from_numpy(scale_np.astype(np.int64)).to(layer.weight_scale.device)
+
+            if not hasattr(layer, "scale_bias"):
+                raise ValueError("shared-expert grouped matmul requires scale_bias")
+            layer.scale_bias.data = self._local_scale_bias(layer).contiguous()
+
+            # Treat the shared projection as one grouped expert. Keep packed
+            # int4 bytes while converting to NZ, then expose groups of four
+            # bytes as the int32 storage expected by the GMM interface.
+            assert layer.weight.data.shape[-1] % 4 == 0, (
+                f"the last dim of weight needs to be divided by 4 but got shape {layer.weight.data.shape}"
+            )
+            layer.weight.data = maybe_trans_nz(layer.weight.data.unsqueeze(0)).view(torch.int32).contiguous()
+            return
+
+        layer.weight.data = maybe_trans_nz(layer.weight.data)
+        if self.is_per_channel_weight:
+            # QuantMatmul consumes the checkpoint dtype, while the fused SiTU
+            # dequantization step requires an FP32 copy of the same scale.
+            layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
+        scale_bias = None
+        if not self.is_per_channel_weight:
+            layer.weight_scale.data = layer.weight_scale.data.to(torch.float32)
+            layer.weight_scale_second.data, scale_bias = self.process_scale_second(
+                layer.weight.data,
+                layer.weight_scale.data,
+                layer.weight_scale_second.data.transpose(0, 1).contiguous(),
+                is_new_quant=self.new_quant_version,
+            )
 
         if self.new_quant_version:
             # Process the loaded data based on layer type
@@ -214,22 +364,19 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
                     layer.scale_bias.data = layer.scale_bias.data.flatten()
                 else:
                     layer.scale_bias.data = layer.scale_bias.data.contiguous()
-        else:
-            if scale_bias is not None:
-                param = torch.nn.Parameter(scale_bias, requires_grad=False)
-                layer.register_parameter("weight_scale_bias", param)
+        elif scale_bias is not None:
+            param = torch.nn.Parameter(scale_bias, requires_grad=False)
+            layer.register_parameter("weight_scale_bias", param)
 
-        # Convert to NPU-specific int4pack format
+        # Convert to NPU-specific int4pack format.
         if self.new_quant_version:
-            # weights on disk are already in packed int4 format
-            # pack 4 int8(int4*2) to int32
+            # Weights on disk are already in packed int4 format; group four
+            # int8 bytes into one int32 storage element.
             assert layer.weight.data.shape[-1] % 4 == 0, (
                 f"the last dim of weight needs to be divided by 4 but got shape {layer.weight.data.shape}"
             )
             layer.weight.data = layer.weight.data.view(torch.int32).contiguous()
         else:
-            # weights are not compressed
-            # need to be packed via npu_convert_weight_to_int4pack
             layer.weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.weight.data.to(torch.int32))
 
 
@@ -373,6 +520,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
         self.dynamic_eplb = get_ascend_config().eplb_config.dynamic_eplb
+        self.realtime_eplb = get_ascend_config().eplb_config.realtime_eplb
         if self.new_quant_version and self.tp_size > 16:
             raise ValueError("The current weight does not support moe part tp>16.")
 
@@ -551,17 +699,86 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             num_experts=num_logical_experts,
             tid2eid=tid2eid,
         )
-
         # this is a naive implementation for experts load balance so as
         # to avoid accumulating too much tokens on a single rank.
-        # currently it is only activated when doing profile runs.
+        # currently it is only activated when doing profile runs, or when
+        # VLLM_ASCEND_FORCE_LOAD_BALANCE=1 for an oracle-balanced serving soak.
         if enable_force_load_balance:
             random_matrix = torch.rand(topk_ids.size(0), num_logical_experts, device=topk_ids.device)
             topk_ids = torch.argsort(random_matrix, dim=1)[:, : topk_ids.size(1)].to(topk_ids.dtype)
 
         topk_weights = topk_weights.to(x.dtype)
+        physical_topk_ids = None
+        if (
+            self.realtime_eplb
+            and not bool(getattr(_EXTRA_CTX, "in_profile_run", False))
+            and not bool(getattr(_EXTRA_CTX, "is_draft_model", False))
+        ):
+            if _EXTRA_CTX.moe_comm_type not in (MoECommType.ALLTOALL, MoECommType.MC2):
+                logger.error(
+                    "[rt_eplb] unexpected_comm layer=%s comm=%s tokens=%s",
+                    getattr(layer, "layer_id", -1),
+                    _EXTRA_CTX.moe_comm_type,
+                    topk_ids.shape[0],
+                )
+                raise RuntimeError(
+                    "realtime_eplb v1 supports the original ALLTOALL path and decode MC2; "
+                    f"got {_EXTRA_CTX.moe_comm_type}"
+                )
+            manager = getattr(layer, "_ascend_realtime_eplb_manager", None)
+            if manager is None:
+                realtime_config = get_ascend_config().eplb_config
+                manager = RealtimeEplbManager(
+                    layer_id=int(getattr(layer, "layer_id", -1)),
+                    num_experts=num_logical_experts,
+                    balance_threshold=float(realtime_config.realtime_balance_threshold),
+                    min_tokens_per_replica=int(realtime_config.realtime_min_tokens_per_replica),
+                    log_interval=int(realtime_config.realtime_log_interval),
+                )
+                layer._ascend_realtime_eplb_manager = manager
+            prefill_mask = getattr(_EXTRA_CTX, "realtime_eplb_prefill_mask", None)
+            tp_size = get_tensor_model_parallel_world_size()
+            if prefill_mask is not None:
+                prepared_token_count = topk_ids.shape[0] * tp_size
+                mask_pad = prepared_token_count - prefill_mask.numel()
+                if mask_pad > 0:
+                    prefill_mask = torch.nn.functional.pad(prefill_mask, (0, mask_pad), value=False)
+                else:
+                    prefill_mask = prefill_mask[:prepared_token_count]
+                if tp_size > 1:
+                    prefill_mask = torch.tensor_split(
+                        prefill_mask,
+                        tp_size,
+                        dim=0,
+                    )[get_tensor_model_parallel_rank()]
+            if prefill_mask is not None and prefill_mask.numel() != topk_ids.shape[0]:
+                raw_mask = getattr(_EXTRA_CTX, "realtime_eplb_prefill_mask", None)
+                logger.error(
+                    "[rt_eplb] mask_mismatch layer=%s mask=%s routes=%s tp=%s raw_mask=%s",
+                    getattr(layer, "layer_id", -1),
+                    prefill_mask.numel(),
+                    topk_ids.shape[0],
+                    tp_size,
+                    None if raw_mask is None else int(raw_mask.numel()),
+                )
+                raise RuntimeError(
+                    "realtime_eplb prefill mask does not match routed token rows: "
+                    f"mask={prefill_mask.numel()}, routes={topk_ids.shape[0]}"
+                )
+            physical_topk_ids = manager.update_and_reroute(
+                layer,
+                topk_ids,
+                mc2_mask,
+                prefill_mask,
+            )
+            # Physical IDs (14 masters + 1 replica slot per rank). Eval maps
+            # 960 bins so rank_imb is post-reroute, not logical 14-wide.
+            maybe_capture_routed_experts(layer, physical_topk_ids)
+        else:
+            # Capture after force-balance so dumps match the experts that actually run.
+            maybe_capture_routed_experts(layer, topk_ids)
 
-        if self.dynamic_eplb:
+        if self.dynamic_eplb or self.realtime_eplb:
             w1 = [i.view(torch.int32) for i in layer.w13_weight_list]
             w1_scale = layer.w13_weight_scale_list
             w2 = [i.view(torch.int32) for i in layer.w2_weight_list]
@@ -601,12 +818,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 w1=w1,
                 w2=w2,
                 quant_type=self.quant_type,
-                dynamic_eplb=self.dynamic_eplb,
+                dynamic_eplb=self.dynamic_eplb or self.realtime_eplb,
                 expert_map=expert_map,
                 global_redundant_expert_num=global_redundant_expert_num,
                 mc2_mask=mc2_mask,
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 log2phy=log2phy,
+                physical_topk_ids=physical_topk_ids,
                 pertoken_scale=pertoken_scale,
                 activation=activation,
                 w1_scale=w1_scale,
@@ -804,7 +1022,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if self.is_per_channel_weight:
             layer.w13_weight_scale.data = self.maybe_squeeze_per_channel_weight_scale(layer.w13_weight_scale.data)
 
-        if self.dynamic_eplb:
+        if self.dynamic_eplb or self.realtime_eplb:
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
             layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]

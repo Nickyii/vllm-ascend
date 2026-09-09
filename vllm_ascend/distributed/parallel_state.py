@@ -16,6 +16,7 @@ _EMBED_TP: GroupCoordinator | None = None
 _P_TP: GroupCoordinator | None = None
 
 _DYNAMIC_EPLB: GroupCoordinator | None = None
+_REALTIME_EPLB: GroupCoordinator | None = None
 
 
 def init_ascend_model_parallel(
@@ -90,6 +91,11 @@ def init_ascend_model_parallel(
         global _DYNAMIC_EPLB
         _DYNAMIC_EPLB = init_model_parallel_group(
             group_ranks, get_world_group().local_rank, backend, group_name="dynamic_eplb"
+        )
+    if get_ascend_config().eplb_config.realtime_eplb:
+        global _REALTIME_EPLB
+        _REALTIME_EPLB = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="realtime_eplb"
         )
 
     # Initialize fine-grained TP process groups on Ascend for four components:
@@ -173,6 +179,11 @@ def get_dynamic_eplb_group() -> GroupCoordinator:
     return _DYNAMIC_EPLB
 
 
+def get_realtime_eplb_group() -> GroupCoordinator:
+    assert _REALTIME_EPLB is not None, "Realtime eplb group is not initialized"
+    return _REALTIME_EPLB
+
+
 def destroy_ascend_model_parallel():
     global _MC2
     if _MC2:
@@ -208,6 +219,11 @@ def destroy_ascend_model_parallel():
     if _DYNAMIC_EPLB:
         _DYNAMIC_EPLB.destroy()
     _DYNAMIC_EPLB = None
+
+    global _REALTIME_EPLB
+    if _REALTIME_EPLB:
+        _REALTIME_EPLB.destroy()
+    _REALTIME_EPLB = None
 
 
 def get_global_rank(parallel_config: ParallelConfig | None = None) -> int:

@@ -150,7 +150,9 @@ class MoECommMethod(ABC):
 
         before_dispatch_evt = torch.npu.current_stream().record_event()
         routed_topk_ids = fused_experts_input.topk_ids
-        if fused_experts_input.routing.log2phy is not None:
+        if fused_experts_input.routing.physical_topk_ids is not None:
+            routed_topk_ids = fused_experts_input.routing.physical_topk_ids
+        elif fused_experts_input.routing.log2phy is not None:
             routed_topk_ids = fused_experts_input.routing.log2phy[routed_topk_ids]
 
         token_dispatch_input = build_token_dispatch_input(
@@ -451,7 +453,9 @@ class FusedMC2CommImpl(MoECommMethod):
 
         # Apply log2phy if needed
         topk_ids = fused_experts_input.topk_ids
-        if fused_experts_input.routing.log2phy is not None:
+        if fused_experts_input.routing.physical_topk_ids is not None:
+            topk_ids = fused_experts_input.routing.physical_topk_ids
+        elif fused_experts_input.routing.log2phy is not None:
             topk_ids = fused_experts_input.routing.log2phy[topk_ids]
 
         expert_tokens = None

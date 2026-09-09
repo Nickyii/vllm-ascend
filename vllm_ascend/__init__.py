@@ -74,13 +74,17 @@ def register_model():
 
     register_kimi_k3_config()
 
-    from vllm_ascend.patch.hunyuan_vl_processor_compat import (
-        install_hunyuan_vl_processor_compat,
-    )
-
     from .models import register_model
 
-    install_hunyuan_vl_processor_compat()
+    try:
+        from vllm_ascend.patch.hunyuan_vl_processor_compat import (
+            install_hunyuan_vl_processor_compat,
+        )
+
+        install_hunyuan_vl_processor_compat()
+    except ImportError:
+        # Container transformers may not ship HunYuanVLProcessor; Kimi-K3 does not need it.
+        pass
 
     register_model()
 
