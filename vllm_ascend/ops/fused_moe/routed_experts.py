@@ -598,6 +598,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
+        realtime = getattr(self, "realtime_eplb", None)
+        short = False
+        replicated = None
+        if realtime is not None:
+            runtime, layer_index = realtime
+            short = runtime.short_allowed(self, _EXTRA_CTX.moe_comm_type, enable_force_load_balance)
+            if short:
+                replicated = runtime.replicated_topk(
+                    self, hidden_states, router_logits, input_ids, moe_comm_method.prepare_finalize
+                )
         prepare_quant_type = self.quant_type
         if (
             prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
@@ -625,12 +635,31 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+        loads = None
+        if replicated is not None:
+            topk_weights, topk_ids, loads = replicated
+            if topk_ids.shape[0] != hidden_states.shape[0]:
+                raise RuntimeError("Replicated router and token dispatcher disagree about source rows")
+        else:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
+        if realtime is not None:
+            topk_ids, self.eplb_dispatch_counts = runtime.route(
+                layer_index,
+                topk_ids,
+                num_source_tokens,
+                padded_hidden_states_shape[0] if padded_hidden_states_shape is not None else num_source_tokens,
+                self.moe_config.is_sequence_parallel,
+                _EXTRA_CTX.moe_comm_type,
+                mc2_mask,
+                enable_force_load_balance,
+                short,
+                loads,
+            )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
@@ -645,6 +674,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
+            if realtime is not None:
+                self.eplb_dispatch_counts = None
 
         eplb_state = self.router.eplb_state
         if eplb_state is not None:

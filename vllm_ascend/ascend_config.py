@@ -317,7 +317,9 @@ class EplbConfig:
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
-    mode: Literal["dynamic", "static"] = "dynamic"
+    mode: Literal["dynamic", "static", "realtime"] = "dynamic"
+    min_replica_tokens: int = Field(default=1024, ge=1, le=2**31 - 1, strict=True)
+    full_histogram_max_tokens: int = Field(default=1023, ge=0, strict=True)
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
 
@@ -325,6 +327,8 @@ class EplbConfig:
     def _validate_config(self):
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
+        if self.mode == "realtime" and self.expert_placement_path is not None:
+            raise ValueError("Realtime EPLB owns its per-batch placements")
         if self.expert_placement_path is not None:
             self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
         elif self.mode == "static":

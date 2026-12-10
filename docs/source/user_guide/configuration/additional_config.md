@@ -291,7 +291,7 @@ Both warmups run on a background thread during weight loading. The worker waits 
 
 **eplb_config**
 
-Accepts `load_collection_phase`, `mode`, `expert_placement_path`, and `stair_config`.
+Accepts `load_collection_phase`, `mode`, `expert_placement_path`, `stair_config`, `min_replica_tokens`, and `full_histogram_max_tokens`.
 Configure upstream EPLB through `--enable-eplb` and `--eplb-config`. Ascend uses the STAIR policy by
 default and moves expert weights asynchronously over HIXL when it is available
 on every EPLB rank, falling back to Gloo CPU staging otherwise. Select
@@ -302,8 +302,10 @@ for the advanced STAIR fields and their defaults.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
+| `min_replica_tokens` | int | `1024` | Minimum candidate expert load for realtime replication. A smaller pure prefill batch can use only primary experts. |
+| `full_histogram_max_tokens` | int | `1023` | Upper bound for building source histograms from replicated router inputs on an eligible short batch. Set to zero to disable. |
 | `load_collection_phase` | str | `"all"` | Select `"all"`, `"prefill"`, or `"decode"` load submission. Only effective with the STAIR policy; a value other than `"all"` requires `--enable-eplb`. Not supported with `data_parallel_size > 1` yet: such deployments force the value back to `"all"` with a startup warning. Any batch containing a prefill request is classified entirely as prefill. |
-| `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
+| `mode` | str | `"dynamic"` | Select `"dynamic"`, `"static"`, or `"realtime"`. In realtime mode the current prefill routes select spare copies and token quotas, with HIXL READs overlapping dispatch. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
 

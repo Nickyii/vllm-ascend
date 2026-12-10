@@ -112,7 +112,16 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {
+        "load_collection_phase",
+        "mode",
+        "expert_placement_path",
+        "stair_config",
+        "min_replica_tokens",
+        "full_histogram_max_tokens",
+    }
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -1352,6 +1361,37 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         )
 
 
+def _validate_realtime_eplb_config(config: VllmConfig) -> None:
+    p = config.parallel_config
+    if not config.model_config.enforce_eager or not p.enable_expert_parallel:
+        raise ValueError("Realtime EPLB requires eager execution with expert parallelism")
+    if (
+        max(
+            p.pipeline_parallel_size,
+            p.prefill_context_parallel_size,
+            p.decode_context_parallel_size,
+        )
+        > 1
+    ):
+        raise ValueError("Realtime EPLB requires unpartitioned pipeline and context dimensions")
+    if config.speculative_config is not None or p.enable_dbo or config.lora_config is not None:
+        raise ValueError("Realtime EPLB requires a single target forward and an undivided execution stream")
+    ep_size = p.tensor_parallel_size * p.data_parallel_size
+    if p.expert_placement_strategy != "linear" or p.eplb_config.num_redundant_experts != ep_size:
+        raise ValueError("The contiguous transfer-plan kernel requires linear placement and one spare per EP rank")
+    if p.eplb_config.log_balancedness:
+        raise ValueError("Native windowed balancedness logging requires dynamic or static EPLB")
+    extra = config.additional_config or {}
+    if (
+        extra.get("enable_fused_mc2", 0)
+        or extra.get("expert_offload_config", {}).get("enabled", False)
+        or extra.get("enable_force_eplb", False)
+    ):
+        raise ValueError("Realtime EPLB requires dispatch and GMM to use the registered weight views")
+    if p.eplb_config.communicator not in (None, "hixl") or config.model_config.runner_type != "generate":
+        raise ValueError("Realtime EPLB requires HIXL transport on a generative model")
+
+
 def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     if vllm_config.parallel_config.enable_eplb:
         offload = vllm_config.offload_config
@@ -1389,10 +1429,10 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         additional_config["eplb_config"] = eplb_config
         vllm_config.additional_config = additional_config
     mode = eplb_config.get("mode", "dynamic")
-    if mode not in ("dynamic", "static"):
-        raise ValueError("additional_config.eplb_config.mode must be 'dynamic' or 'static'.")
+    if mode not in ("dynamic", "static", "realtime"):
+        raise ValueError("additional_config.eplb_config.mode must be 'dynamic', 'static' or 'realtime'.")
     if mode != "dynamic" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-        raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+        raise ValueError(f"additional_config.eplb_config.mode='{mode}' requires --enable-eplb.")
     load_collection_phase = eplb_config.get("load_collection_phase", "all")
     # Disabled drafts inherit this target-only setting but never collect
     # EPLB load. Keep target validation strict and preserve other checks.
@@ -1423,6 +1463,9 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     if vllm_config.parallel_config.enable_eplb:
         if vllm_config.parallel_config.enable_elastic_ep:
             raise ValueError("EPLB is not supported with elastic EP on Ascend.")
+        if mode == "realtime":
+            _validate_realtime_eplb_config(vllm_config)
+            return
         if mode == "static":
             vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
             load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)

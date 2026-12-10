@@ -277,6 +277,10 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+if(SOC_VERSION MATCHES "ascend910_93.*")
+  add_subdirectory(csrc/realtime_eplb)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

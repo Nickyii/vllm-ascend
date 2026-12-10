@@ -166,6 +166,7 @@ def build_fused_experts_input(
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,
             pertoken_scale=pertoken_scale,
+            eplb_dispatch_counts=getattr(layer, "eplb_dispatch_counts", None),
         ),
         activation=activation,
         need_trans=need_trans,

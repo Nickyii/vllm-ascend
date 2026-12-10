@@ -76,7 +76,9 @@ class AscendEPLBController(EPLBController):
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
-        if self.mode == "static":
+        self.realtime = None
+        self._realtime_config = ascend_eplb_config
+        if self.mode in ("static", "realtime"):
             _clear_auto_selected(parallel_config.eplb_config)
         elif parallel_config.enable_eplb:
             stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
@@ -94,7 +96,7 @@ class AscendEPLBController(EPLBController):
         self._spec_config = None
         self._draft_bound = False
         ACTIVE_STATIC_CONTROLLER.set(self if self.parallel_config.enable_eplb and self.mode == "static" else None)
-        if self.parallel_config.enable_eplb and self.mode != "static":
+        if self.parallel_config.enable_eplb and self.mode == "dynamic":
             self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
             if self.expert_placement_path is not None:
                 self.state.enable_placement_export(self.expert_placement_path)
@@ -209,6 +211,11 @@ class AscendEPLBController(EPLBController):
                 self._has_registered_models = True
 
     def maybe_register_model(self, model: nn.Module, model_config: Any, *args: Any, **kwargs: Any) -> bool:
+        if self.mode == "realtime":
+            from vllm_ascend.distributed.eplb.realtime import RealtimeEplb
+
+            self.realtime = RealtimeEplb.from_model(model, model_config, self._realtime_config)
+            return False  # No periodic rebalance loop.
         if self.mode == "static":
             return bool(self.state is not None and self._has_registered_models)
         return super().maybe_register_model(model, model_config, *args, **kwargs)

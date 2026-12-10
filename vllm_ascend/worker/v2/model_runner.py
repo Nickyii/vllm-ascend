@@ -754,6 +754,10 @@ class NPUModelRunner(GPUModelRunner):
             )
 
     def shutdown(self) -> None:
+        realtime = getattr(getattr(self, "eplb", None), "realtime", None)
+        if realtime is not None:
+            realtime.close()
+            self.eplb.realtime = None
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
@@ -1205,6 +1209,14 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
+        if self.eplb.realtime is not None:
+            self.eplb.realtime.set_batch_prefill_mask(
+                num_scheduled_tokens_np,
+                batch_req_state.prefill_len_np,
+                batch_req_state.num_computed_prefill_tokens_np,
+                num_tokens_after_padding,
+                self.device,
+            )
 
         # Graph dispatch may classify a PD prompt-tail step as decode, but
         # its input still comes from all_token_ids rather than sampled tokens.
@@ -1459,6 +1471,8 @@ class NPUModelRunner(GPUModelRunner):
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
         keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
+        if self.eplb.realtime is not None:
+            self.eplb.realtime.set_batch_dummy()
         recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a

@@ -16,8 +16,12 @@
 #
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.eplb.dispatch_counts import EplbDispatchCounts
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,3 +40,4 @@ class MoeRouterInput:
     mc2_mask: torch.Tensor | None
     apply_router_weight_on_input: bool
     pertoken_scale: torch.Tensor | None = None
+    eplb_dispatch_counts: "EplbDispatchCounts | None" = None

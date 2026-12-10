@@ -161,6 +161,9 @@ class MoECommMethod(ABC):
             token_dispatch_output=token_dispatch_output,
             moe_config=self.moe_config,
         )
+        realtime = getattr(fused_experts_input.layer, "realtime_eplb", None)
+        if realtime is not None:
+            realtime[0].wait_before_gmm()
         if quant_method is None:
             # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
             # its own MLP implementation.
