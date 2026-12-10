@@ -100,7 +100,7 @@ public:
         pipe_->InitBuffer(bestSBuf_, kMaxXfer * sizeof(int32_t));
         pipe_->InitBuffer(bestTBuf_, kMaxXfer * sizeof(int32_t));
         pipe_->InitBuffer(bestQBuf_, kMaxXfer * sizeof(int32_t));
-        pipe_->InitBuffer(workEBuf_, kMaxXfer * sizeof(int32_t));
+        pipe_->InitBuffer(candidateExpertIdsBuf_, kMaxXfer * sizeof(int32_t));
         pipe_->InitBuffer(workSBuf_, kMaxXfer * sizeof(int32_t));
         pipe_->InitBuffer(workTBuf_, kMaxXfer * sizeof(int32_t));
         pipe_->InitBuffer(workQBuf_, kMaxXfer * sizeof(int32_t));
@@ -374,14 +374,14 @@ private:
     __aicore__ inline void UndoExports(int32_t nXfer)
     {
         auto exported = exportedBuf_.Get<int32_t>();
-        auto workE = workEBuf_.Get<int32_t>();
+        auto candidateExpertIds = candidateExpertIdsBuf_.Get<int32_t>();
         auto workT = workTBuf_.Get<int32_t>();
         auto occ = occBuf_.Get<int32_t>();
         for (int32_t i = 0; i < nXfer; ++i) {
-            exported.SetValue(workE.GetValue(i), 0);
+            exported.SetValue(candidateExpertIds.GetValue(i), 0);
             if (redundant_ > 1) {
                 const uint32_t target = static_cast<uint32_t>(workT.GetValue(i));
-                const uint32_t word = static_cast<uint32_t>(workE.GetValue(i)) * 2 + (target >> 5);
+                const uint32_t word = static_cast<uint32_t>(candidateExpertIds.GetValue(i)) * 2 + (target >> 5);
                 occ.SetValue(word, occ.GetValue(word) & ~(1u << (target & 31)));
             }
         }
@@ -445,13 +445,13 @@ private:
         auto bestT = bestTBuf_.Get<int32_t>();
         auto bestQ = bestQBuf_.Get<int32_t>();
         auto bestSlot = bestSlotBuf_.Get<int32_t>();
-        auto workE = workEBuf_.Get<int32_t>();
+        auto candidateExpertIds = candidateExpertIdsBuf_.Get<int32_t>();
         auto workS = workSBuf_.Get<int32_t>();
         auto workT = workTBuf_.Get<int32_t>();
         auto workQ = workQBuf_.Get<int32_t>();
         auto workSlot = workSlotBuf_.Get<int32_t>();
         for (int32_t i = 0; i < nXfer; ++i) {
-            bestE.SetValue(i, workE.GetValue(i));
+            bestE.SetValue(i, candidateExpertIds.GetValue(i));
             bestS.SetValue(i, workS.GetValue(i));
             bestT.SetValue(i, workT.GetValue(i));
             bestQ.SetValue(i, workQ.GetValue(i));
@@ -472,7 +472,7 @@ private:
         auto exported = exportedBuf_.Get<int32_t>();
         auto sourceOrder = orderBuf_.Get<int32_t>();
         auto sorted = sortedBuf_.Get<int32_t>();
-        auto workE = workEBuf_.Get<int32_t>();
+        auto candidateExpertIds = candidateExpertIdsBuf_.Get<int32_t>();
         auto workS = workSBuf_.Get<int32_t>();
         auto workT = workTBuf_.Get<int32_t>();
         auto workQ = workQBuf_.Get<int32_t>();
@@ -550,7 +550,7 @@ private:
                         UndoExports(nXfer);
                         return false;
                     }
-                    workE.SetValue(nXfer, expert);
+                    candidateExpertIds.SetValue(nXfer, expert);
                     workS.SetValue(nXfer, source);
                     workT.SetValue(nXfer, target);
                     workQ.SetValue(nXfer, quota);
@@ -590,7 +590,7 @@ private:
         auto sources = orderBuf_.Get<int32_t>();
         auto targets = slackBuf_.Get<int32_t>();
         auto sorted = sortedBuf_.Get<int32_t>();
-        auto workE = workEBuf_.Get<int32_t>();
+        auto candidateExpertIds = candidateExpertIdsBuf_.Get<int32_t>();
         auto workS = workSBuf_.Get<int32_t>();
         auto workT = workTBuf_.Get<int32_t>();
         auto workQ = workQBuf_.Get<int32_t>();
@@ -634,7 +634,7 @@ private:
                         nXfer >= static_cast<int32_t>(numRanks_)) {
                         return false;
                     }
-                    workE.SetValue(nXfer, expert);
+                    candidateExpertIds.SetValue(nXfer, expert);
                     workS.SetValue(nXfer, source);
                     workT.SetValue(nXfer, target);
                     workQ.SetValue(nXfer, quota);
@@ -899,7 +899,7 @@ private:
     AscendC::TBuf<AscendC::QuePosition::VECCALC> globalBuf_, rankBuf_, excessBuf_, slackBuf_, slotBuf_;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> exportedBuf_, orderBuf_, expertOrderBuf_;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> bestEBuf_, bestSBuf_, bestTBuf_, bestQBuf_;
-    AscendC::TBuf<AscendC::QuePosition::VECCALC> workEBuf_, workSBuf_, workTBuf_, workQBuf_;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> candidateExpertIdsBuf_, workSBuf_, workTBuf_, workQBuf_;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> workSlotBuf_, bestSlotBuf_, occBuf_;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> nInstBuf_, afterBuf_;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> hostRemBuf_, tmp64Buf_, rowBuf_, alloc0Buf_, sortedBuf_, colTileBuf_;

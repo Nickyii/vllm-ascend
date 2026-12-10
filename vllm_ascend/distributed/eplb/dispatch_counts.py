@@ -243,7 +243,7 @@ class EplbDispatchCountReuse:
     def for_layout(cls, rank, ranks, logical_experts, physical_slots, layer_count):
         masters, remainder = divmod(logical_experts, ranks)
         # This kernel reads the native single-spare placement/transfer ABI.
-        # EP and master tiles use power-of-two aranges.
+        # Both tl.arange tile widths must be powers of two.
         if remainder or masters <= 0 or physical_slots - masters != 1 or ranks & (ranks - 1) or masters & (masters - 1):
             return None
         return cls(rank, ranks, masters, physical_slots, layer_count)
