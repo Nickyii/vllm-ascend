@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from concurrent.futures import Future
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from vllm_ascend.distributed.eplb.realtime import RealtimeEplb, _transfer_plan_stride
@@ -77,3 +79,55 @@ def test_completed_plan_needs_no_device_wait():
     with patch("torch_npu.npu.ExternalEvent") as new_event:
         runtime.wait_before_gmm()
         new_event.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_realtime_preserves_deferred_topk(monkeypatch, enabled, deferred):
+    from vllm_ascend.ops.fused_moe import routed_experts as module
+
+    hidden, logits = torch.zeros(2, 4), torch.zeros(2, 8)
+    ids = torch.tensor([[0], [4]])
+    weights, loads, physical = torch.ones_like(ids), object(), ids + 1
+    ready, done = object(), object()
+    comm = Mock()
+    comm.prepare.return_value = SimpleNamespace(
+        hidden_states=hidden, router_logits=logits, mc2_mask=None, padded_hidden_states_shape=None, pertoken_scale=None
+    )
+    kind = module.MoECommType.ALLTOALL
+    monkeypatch.setattr(module, "_EXTRA_CTX", SimpleNamespace(in_profile_run=False, moe_comm_type=kind))
+    monkeypatch.setattr(module, "get_forward_context", lambda: None)
+    monkeypatch.setattr(module, "get_moe_comm_method", lambda *_: comm)
+    layer = SimpleNamespace(
+        enable_npugraph_ex_static_kernel=False,
+        quant_type=module.QuantType.NONE,
+        quant_method=Mock(),
+        moe_config=SimpleNamespace(is_sequence_parallel=False),
+        router=SimpleNamespace(eplb_state=None),
+        return_with_event=True,
+        _can_route_on_owner=Mock(return_value=False),
+        _select_experts=Mock(return_value=(weights, ids)),
+        _select_experts_with_overlap=Mock(return_value=(weights, ids, done)),
+    )
+    runtime = Mock()
+    if enabled:
+        layer.realtime_eplb = runtime, 3
+        runtime.short_allowed.return_value = True
+        runtime.replicated_topk.return_value = weights, ids, loads
+        runtime.route.return_value = physical, object()
+
+    _, milestones = module.AscendRoutedExperts._forward_with_preselected_comm(
+        layer, hidden, logits, None, ready if deferred else None, mega_gate=None, prequantized_mx=None
+    )
+
+    assert milestones.topk_done is (done if deferred else None)
+    if deferred:
+        layer._select_experts_with_overlap.assert_called_once_with(hidden, logits, False, ready)
+    if enabled:
+        runtime.route.assert_called_once_with(3, ids, 2, 2, False, kind, None, False, True, None if deferred else loads)
+        assert layer.eplb_dispatch_counts is None
+    if enabled and not deferred:
+        runtime.replicated_topk.assert_called_once_with(layer, hidden, logits, None, comm.prepare_finalize)
+    else:
+        runtime.replicated_topk.assert_not_called()
+    assert layer.quant_method.apply.call_args.kwargs["topk_ids"] is (physical if enabled else ids)

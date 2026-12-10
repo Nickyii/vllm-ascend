@@ -26,7 +26,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from vllm.config import DeviceConfig, KVTransferConfig
+from pydantic import ValidationError
+from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -1024,6 +1025,25 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_torch_npu_profiler_with_stack_defaults_off(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+
+        ascend_config = init_ascend_config(test_vllm_config)
+
+        self.assertFalse(ascend_config.torch_npu_profiler_with_stack)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_torch_npu_profiler_with_stack_uses_additional_config(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"torch_npu_profiler_with_stack": True}
+
+        ascend_config = init_ascend_config(test_vllm_config)
+
+        self.assertTrue(ascend_config.torch_npu_profiler_with_stack)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_sequence_parallel_and_shared_expert_dp_are_independent(self, mock_check_and_update_config):
         for use_sequence_parallel_moe, enable_shared_expert_dp in (
             (False, False),
@@ -1584,6 +1604,34 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             (1, 1, 1, 1, 1),
         )
 
+    def test_finegrained_tp_rejects_pipeline_parallelism(self):
+        for field_name in (
+            "oproj_tensor_parallel_size",
+            "lmhead_tensor_parallel_size",
+            "embedding_tensor_parallel_size",
+            "mlp_tensor_parallel_size",
+        ):
+            with self.subTest(field_name=field_name):
+                config = FinegrainedTPConfig(**{field_name: 2})
+                with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
+                    config._validate_preconditions(self._oproj_tp_vllm_config(pipeline_parallel_size=2))
+
+    def test_finegrained_tp_allows_pipeline_parallelism_when_disabled(self):
+        vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2)
+        FinegrainedTPConfig()._validate_preconditions(vc)
+        FinegrainedTPConfig(embedding_tensor_parallel_size=0, lmhead_tensor_parallel_size=0)._validate_preconditions(vc)
+
+    def test_finegrained_tp_pipeline_check_uses_effective_sizes(self):
+        vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2, max_cudagraph_capture_size=128)
+        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=2)
+        config._validate_preconditions(vc)
+        self.assertEqual(config.oproj_tensor_parallel_size, 1)
+        self.assertEqual(config.mlp_tensor_parallel_size, 1)
+
+        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, embedding_tensor_parallel_size=2)
+        with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
+            config._validate_preconditions(vc)
+
     def _oproj_tp_vllm_config(
         self,
         max_num_batched_tokens=8192,
@@ -1593,6 +1641,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         cudagraph_capture_sizes=None,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         prefill_context_parallel_size=1,
+        pipeline_parallel_size=1,
     ):
         speculative_config = None
         if num_speculative_tokens:
@@ -1602,6 +1651,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
                 tensor_parallel_size=1,
                 data_parallel_size=8,
                 prefill_context_parallel_size=prefill_context_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
             ),
             compilation_config=SimpleNamespace(
                 cudagraph_mode=cudagraph_mode,
@@ -2212,6 +2262,34 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
             self.assertIs(get_ascend_config(), target)
             self.assertTrue(is_mega_moe_supported())
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    @patch.object(AscendConfig, "derive_and_validate")
+    def test_deepgemm_uses_mode_3_without_cann(self, _derive, _platform):
+        for options in ({}, {"enable_fused_mc2": 0}, {"enable_fused_mc2": 3}):
+            with self.subTest(options=options):
+                vc = VllmConfig(kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"))
+                vc.additional_config = options
+                with patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None):
+                    config = init_ascend_config(vc)
+                self.assertTrue(config.megamoe_shared_expert_fusion)
+                self.assertEqual(config.enable_fused_mc2, 1)
+                self.assertFalse(config._megamoe_supported)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_deepgemm_is_an_unknown_additional_config_key(self, _platform):
+        vc = VllmConfig()
+        vc.additional_config = {"deepgemm_mega_moe": True}
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+            self.assertRaises(ValidationError) as caught,
+        ):
+            init_ascend_config(vc)
+        (error,) = caught.exception.errors()
+        self.assertEqual(error["loc"], ("deepgemm_mega_moe",))
+        self.assertEqual(error["type"], "unexpected_keyword_argument")
 
     @_clean_up
     @patch(
