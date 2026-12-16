@@ -341,7 +341,9 @@ class RealtimeEplb:
                 self.ranks, self.slots, ids.shape[1], x.shape[1], views[2][0].numel(), sym.num_max_tokens_per_rank
             )
             self.mega = MegaMoeExecution(layout, len(self.resident), self.min_tokens, self.device)
-            logger.info("Realtime MegaMoE mixed kernel rank=%d layout=%s window=%d", self.rank, layout, sym.ccl_buffer_size)
+            logger.info(
+                "Realtime MegaMoE mixed kernel rank=%d layout=%s window=%d", self.rank, layout, sym.ccl_buffer_size
+            )
         return self.mega.run(index, sym, x, ids, weights, mask, self.active_rows, views)
 
     def close(self):

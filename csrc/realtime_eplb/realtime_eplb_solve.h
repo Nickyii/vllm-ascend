@@ -119,6 +119,7 @@ public:
         pipe_->InitBuffer(colTileBuf_, kMaxRanks * kColTile * sizeof(int32_t));
     }
 
+    template <bool Fused = false>
     __aicore__ inline void Process()
     {
         if (AscendC::GetBlockIdx() != 0) {
@@ -133,37 +134,49 @@ public:
         // ascending r order, so sums are bit-identical to the original loop.
         AscendC::Duplicate(globalLoads, 0, numExperts_);
         auto row = rowBuf_.Get<int32_t>();
-        const uint32_t kFullTiles = numExperts_ / kColTile;
-        for (uint32_t tile = 0; tile < kFullTiles; ++tile) {
-            const uint32_t e0 = tile * kColTile;
-            if (tile > 0) {
-                // Prior tile's vector Adds must finish reading colTile before
-                // the next MTE2 transfer reuses the same UB buffer (WAR).
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-            }
-            CopyLoadsTile(e0, kColTile);
+        if constexpr (Fused) {
+            // The A3 fused backend validates one aligned tile of logical experts.
+            // Keep its rows in UB for the per-source replica quotas below.
+            CopyLoadsTile(0, numExperts_);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             auto colTile = colTileBuf_.Get<int32_t>();
             for (uint32_t r = 0; r < numRanks_; ++r) {
-                AscendC::Add(globalLoads[e0], globalLoads[e0], colTile[r * kColTile], kColTile);
+                AscendC::Add(globalLoads, globalLoads, colTile[r * numExperts_], numExperts_);
             }
-        }
-        // tail experts (E not a multiple of kColTile): per-row copy+add — a
-        // packed [R, tailN] tile would leave the vector adds 32B-unaligned
-        const uint32_t tailN = numExperts_ - kFullTiles * kColTile;
-        if (tailN > 0) {
-            const uint32_t e0 = kFullTiles * kColTile;
-            for (uint32_t r = 0; r < numRanks_; ++r) {
-                EplbCopyGm2Ub(row, loadsGm_[r * numExperts_ + e0], tailN);
+        } else {
+            const uint32_t kFullTiles = numExperts_ / kColTile;
+            for (uint32_t tile = 0; tile < kFullTiles; ++tile) {
+                const uint32_t e0 = tile * kColTile;
+                if (tile > 0) {
+                    // Prior tile's vector Adds must finish reading colTile before
+                    // the next MTE2 transfer reuses the same UB buffer (WAR).
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                }
+                CopyLoadsTile(e0, kColTile);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-                AscendC::Add(globalLoads[e0], globalLoads[e0], row, tailN);
-                // WAR barrier (same as the original loop): the next row copy
-                // must not overwrite `row` while this Add is still reading it
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                auto colTile = colTileBuf_.Get<int32_t>();
+                for (uint32_t r = 0; r < numRanks_; ++r) {
+                    AscendC::Add(globalLoads[e0], globalLoads[e0], colTile[r * kColTile], kColTile);
+                }
+            }
+            // tail experts (E not a multiple of kColTile): per-row copy+add — a
+            // packed [R, tailN] tile would leave the vector adds 32B-unaligned
+            const uint32_t tailN = numExperts_ - kFullTiles * kColTile;
+            if (tailN > 0) {
+                const uint32_t e0 = kFullTiles * kColTile;
+                for (uint32_t r = 0; r < numRanks_; ++r) {
+                    EplbCopyGm2Ub(row, loadsGm_[r * numExperts_ + e0], tailN);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                    AscendC::Add(globalLoads[e0], globalLoads[e0], row, tailN);
+                    // WAR barrier (same as the original loop): the next row copy
+                    // must not overwrite `row` while this Add is still reading it
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                }
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -184,7 +197,9 @@ public:
         }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
-        EplbCopyUb2Gm(rankBeforeGm_, rankLoads, numRanks_);
+        if constexpr (!Fused) {
+            EplbCopyUb2Gm(rankBeforeGm_, rankLoads, numRanks_);
+        }
 
         int32_t total = 0;
         for (uint32_t r = 0; r < numRanks_; ++r) {
@@ -284,35 +299,43 @@ public:
         auto replicaAlloc = workQBuf_.Get<int32_t>();
         auto bestSlot = bestSlotBuf_.Get<int32_t>();
         auto replicaPid = workSBuf_.Get<int32_t>();
-        DecomposeLocal(nInst, pid0, quota0, alloc0, bestE, bestT, bestQ, replicaAlloc, bestN);
+        DecomposeLocal<Fused>(nInst, pid0, quota0, alloc0, bestE, bestT, bestQ, replicaAlloc, bestN);
         for (int32_t i = 0; i < bestN; ++i) {
             replicaPid.SetValue(i, bestT.GetValue(i) * static_cast<int32_t>(physicalPerRank_) +
                                        static_cast<int32_t>(masters_) + bestSlot.GetValue(i));
         }
 
         auto after = afterBuf_.Get<int32_t>();
-        AscendC::Duplicate(after, 0, numRanks_);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        for (uint32_t e = 0; e < numExperts_; ++e) {
-            const int32_t rank = pid0.GetValue(e) / static_cast<int32_t>(physicalPerRank_);
-            after.SetValue(rank, after.GetValue(rank) + quota0.GetValue(e));
-        }
-        for (int32_t i = 0; i < bestN; ++i) {
-            const int32_t rank = bestT.GetValue(i);
-            after.SetValue(rank, after.GetValue(rank) + bestQ.GetValue(i));
+        if constexpr (!Fused) {
+            AscendC::Duplicate(after, 0, numRanks_);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            for (uint32_t e = 0; e < numExperts_; ++e) {
+                const int32_t rank = pid0.GetValue(e) / static_cast<int32_t>(physicalPerRank_);
+                after.SetValue(rank, after.GetValue(rank) + quota0.GetValue(e));
+            }
+            for (int32_t i = 0; i < bestN; ++i) {
+                const int32_t rank = bestT.GetValue(i);
+                after.SetValue(rank, after.GetValue(rank) + bestQ.GetValue(i));
+            }
         }
 
         FlushPacked(physicalIdsGm_, pid0, replicaPid, bestE, bestN);
-        FlushPacked(quotasGm_, quota0, bestQ, bestE, bestN);
+        if constexpr (!Fused) {
+            FlushPacked(quotasGm_, quota0, bestQ, bestE, bestN);
+        }
         FlushPacked(localAllocGm_, alloc0, replicaAlloc, bestE, bestN);
 
         nTransfersGm_.SetValue(0, bestN);
-        thresholdGm_.SetValue(0, bestThr);
+        if constexpr (!Fused) {
+            thresholdGm_.SetValue(0, bestThr);
+        }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         EplbCopyUb2Gm(nInstGm_, nInst, numExperts_);
-        EplbCopyUb2Gm(rankAfterGm_, after, numRanks_);
+        if constexpr (!Fused) {
+            EplbCopyUb2Gm(rankAfterGm_, after, numRanks_);
+        }
         const uint32_t xferLen = redundant_ * numRanks_;
         for (uint32_t i = 0; i < xferLen; ++i) {
             if (static_cast<int32_t>(i) >= bestN) {
@@ -328,7 +351,9 @@ public:
         EplbCopyUb2Gm(xferExpertGm_, bestE, xferLen);
         EplbCopyUb2Gm(xferSrcGm_, bestS, xferLen);
         EplbCopyUb2Gm(xferTgtGm_, bestT, xferLen);
-        EplbCopyUb2Gm(xferQuotaGm_, bestQ, xferLen);
+        if constexpr (!Fused) {
+            EplbCopyUb2Gm(xferQuotaGm_, bestQ, xferLen);
+        }
     }
 
 private:
@@ -725,6 +750,7 @@ private:
         }
     }
 
+    template <bool Fused>
     __aicore__ inline void DecomposeLocal(AscendC::LocalTensor<int32_t> nInst,
                                           AscendC::LocalTensor<int32_t> pid0,
                                           AscendC::LocalTensor<int32_t> quota0,
@@ -737,8 +763,8 @@ private:
         auto hostRem = hostRemBuf_.Get<int32_t>();
         auto remainders = tmp64Buf_.Get<int32_t>();
         auto colTile = colTileBuf_.Get<int32_t>();
-        const bool sparseAllocation = numRanks_ == kSparseAllocationRanks && numExperts_ == kColTile &&
-                                      redundant_ == 1;
+        const bool sparseAllocation = Fused ||
+                                      (numRanks_ == kSparseAllocationRanks && numExperts_ == kColTile && redundant_ == 1);
         if (sparseAllocation) {
             // For nonnegative histogram counts, an expert with only its master
             // instance routes this source's entire count to that instance.
@@ -746,7 +772,7 @@ private:
             // tile loaded for global reduction, before FlushPacked overwrites it.
             AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-            AscendC::Add(alloc0, colTile[sourceRank_ * kColTile], alloc0, kColTile);
+            AscendC::Add(alloc0, colTile[sourceRank_ * numExperts_], alloc0, numExperts_);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 #include <ATen/ATen.h>
 #include <torch/library.h>
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include "mega_moe_tiling_a2a3.h"
@@ -94,21 +95,41 @@ std::tuple<at::Tensor, at::Tensor> run(
     }
     auto out = at::empty_like(x);
     auto tokens = at::empty({slots}, ids.options());
-    auto stream = c10_npu::getCurrentNPUStream().stream();
+    auto current = c10_npu::getCurrentNPUStream();
+    auto stream = current.stream();
+    auto addr = [](const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+    // Keep the task queue independent of Python tensor ownership. The NPU
+    // allocator protects storage on this stream, including temporary casts.
+    auto context_ptr = addr(context);
+    auto x_ptr = addr(x);
+    auto ids_ptr = addr(ids);
+    auto weights_ptr = addr(weights);
+    auto lists_ptr = addr(descriptors);
+    auto mask_ptr = mask ? addr(*mask) : nullptr;
+    auto out_ptr = addr(out);
+    auto tokens_ptr = addr(tokens);
+    auto workspace_ptr = addr(workspace);
+    auto tiling_ptr = addr(tiling) + (x.size(0) - 1) * kStepBytes;
+    auto prefill_ptr = prefill ? addr(*prefill) : nullptr;
+    auto tags_ptr = addr(tags);
     at_npu::native::OpCommand cmd;
     cmd.Name("realtime_eplb_mega_moe");
-    // Value capture retains all tensor handles until the task queue submits
-    // the kernel. Inputs and workspace are owned by the current NPU stream.
     cmd.SetCustomHandler([=]() -> int {
-        auto addr = [](const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
-        launch_realtime_eplb_mega_moe(
-            cores, stream, addr(context), addr(x), addr(ids), addr(weights), addr(descriptors),
-            mask ? addr(*mask) : nullptr, addr(out), addr(tokens), addr(workspace),
-            addr(tiling) + (x.size(0) - 1) * kStepBytes, prefill ? addr(*prefill) : nullptr,
-            addr(tags), min_tokens, epoch, offset);
+        launch_realtime_eplb_mega_moe(cores, stream, context_ptr, x_ptr, ids_ptr, weights_ptr, lists_ptr,
+                                      mask_ptr, out_ptr, tokens_ptr, workspace_ptr, tiling_ptr, prefill_ptr,
+                                      tags_ptr, min_tokens, epoch, offset);
         return 0;
     });
     cmd.Run();
+    for (const auto* t : {&x, &ids, &weights, &descriptors, &workspace, &tiling, &tags}) {
+        c10_npu::NPUCachingAllocator::recordStream(t->storage().data_ptr(), current);
+    }
+    if (mask) {
+        c10_npu::NPUCachingAllocator::recordStream(mask->storage().data_ptr(), current);
+    }
+    if (prefill) {
+        c10_npu::NPUCachingAllocator::recordStream(prefill->storage().data_ptr(), current);
+    }
     return {out, tokens};
 }
 } // namespace

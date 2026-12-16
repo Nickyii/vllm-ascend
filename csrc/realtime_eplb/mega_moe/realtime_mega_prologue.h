@@ -168,7 +168,7 @@ struct Prologue {
             solver.Init(Loads(rank), count, expert, src, dst, dst + kControlStride, instances, physical,
                         physical + experts * ranks, allocation, dst + 2 * kControlStride, dst + 3 * kControlStride,
                         dst + 4 * kControlStride, ranks, experts, rank, 1100, minTokens, 1);
-            solver.Process();
+            solver.Process<true>();
             PipeBarrier<PIPE_ALL>();
             gm_dcci(count);
             pipe.Destroy();
@@ -233,57 +233,100 @@ struct Prologue {
         PipeBarrier<PIPE_ALL>();
     }
 
-    __aicore__ inline void CopyRow(GM_ADDR from, GM_ADDR to, uint32_t bytes)
+    __aicore__ inline void CopyRow(GM_ADDR from, GM_ADDR to, uint32_t bytes, uint32_t worker, uint32_t group)
     {
-        auto buf = Local<uint8_t>(0, kCopyTile);
-        for (uint32_t offset = lane * kCopyTile; offset < bytes; offset += lanes * kCopyTile) {
-            uint32_t n = bytes - offset < kCopyTile ? bytes - offset : kCopyTile;
-            DataCopy(buf, Global<uint8_t>(from + offset), n);
-            Fence<HardEvent::MTE2_MTE3>();
-            DataCopy(Global<uint8_t>(to + offset), buf, n);
-            Fence<HardEvent::MTE3_MTE2>();
+        // Alternate two UB tiles. A row can be read before the previous
+        // remote write completes, but never reuse an in-flight UB tile.
+        const uint32_t step = group * kCopyTile;
+        uint32_t offset = worker * kCopyTile;
+        if (offset >= bytes) {
+            return;
         }
+        auto src = Global<uint8_t>(from);
+        auto dstView = Global<uint8_t>(to);
+        uint32_t i = 0;
+        for (; offset < bytes; offset += step, ++i) {
+            auto id = (i & 1) == 0 ? EVENT_ID0 : EVENT_ID1;
+            auto buf = Local<uint8_t>((i & 1) * kCopyTile, kCopyTile);
+            uint32_t n = bytes - offset < kCopyTile ? bytes - offset : kCopyTile;
+            if (i >= 2) {
+                WaitFlag<HardEvent::MTE3_MTE2>(id);
+            }
+            DataCopy(buf, src[offset], n);
+            SetFlag<HardEvent::MTE2_MTE3>(id);
+            WaitFlag<HardEvent::MTE2_MTE3>(id);
+            DataCopy(dstView[offset], buf, n);
+            if (offset + 2 * step < bytes) {
+                SetFlag<HardEvent::MTE3_MTE2>(id);
+            }
+        }
+        Fence<HardEvent::MTE3_MTE2>();
     }
 
-    __aicore__ inline void CopyExpert(uint32_t index, uint32_t peer, bool push)
+    __aicore__ inline void CopyExpert(uint32_t index, uint32_t peer, bool push, uint32_t worker, uint32_t group)
     {
         GM_ADDR slot = Window(peer) + kPhaseBytes;
         uint32_t sizes[4] = {hidden * width, hidden * (width / 2), width * 8, hidden * 8};
         for (uint32_t i = 0; i < 4; ++i) {
             GM_ADDR row = GetTensorAddr<uint8_t>(index, descriptors + i * kDescriptorBytes);
-            CopyRow(push ? row : slot, push ? slot : row, sizes[i]);
+            CopyRow(push ? row : slot, push ? slot : row, sizes[i], worker, group);
             slot += sizes[i];
         }
     }
 
     __aicore__ inline void Move()
     {
-        // The deterministic plan is replicated. A target receives at most
-        // one expert, and all sources maintain the same per-layer tag vector.
         auto plan = Local<int32_t>(65536, kControlStride * 4);
         auto tags = Local<int32_t>(69632, ranks);
+        auto send = Local<int32_t>(70016, ranks);
         DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
         DataCopy(tags, Global<int32_t>(resident), ranks);
         Fence<HardEvent::MTE2_S>();
         int32_t transfers = plan.GetValue(0);
+        uint32_t fanout = 0;
         bool receive = false;
+        bool changed = false;
         for (int32_t i = 0; i < transfers; ++i) {
             int32_t e = plan.GetValue(kControlStride + i);
             uint32_t owner = plan.GetValue(2 * kControlStride + i);
             uint32_t target = plan.GetValue(3 * kControlStride + i);
             if (tags.GetValue(target) != e) {
+                changed = true;
                 if (owner == rank) {
-                    CopyExpert(e % masters, target, true);
+                    send.SetValue(fanout++, i);
                 }
                 receive |= target == rank;
                 tags.SetValue(target, e);
             }
         }
-        Rendezvous(1);
-        if (receive) {
-            CopyExpert(masters, rank, false);
+        if (fanout != 0) {
+            // Stripe the AIVs over outgoing links, including remainders
+            // when the number of lanes is not a multiple of the fan-out.
+            uint32_t link = lane % fanout;
+            uint32_t index = send.GetValue(link);
+            uint32_t e = plan.GetValue(kControlStride + index);
+            uint32_t target = plan.GetValue(3 * kControlStride + index);
+            CopyExpert(e % masters, target, true, lane / fanout, (lanes + fanout - link - 1) / fanout);
         }
-        if (lane == 0) {
+        // No lane may publish updated tags before all lanes have read the
+        // old vector. Release only the receivers whose weights changed.
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (lane < fanout) {
+            uint32_t target = plan.GetValue(3 * kControlStride + send.GetValue(lane));
+            auto flag = reinterpret_cast<__gm__ int64_t*>(Window(target) + kControlStride * kCacheLine);
+            gm_store(flag, static_cast<int64_t>(epoch));
+            gm_dcci(flag);
+        }
+        if (receive) {
+            if (lane == 0) {
+                auto flag = reinterpret_cast<__gm__ int64_t*>(Window(rank) + kControlStride * kCacheLine);
+                gm_signal_wait_until_eq_for_barrier(flag, static_cast<int64_t>(epoch));
+            }
+            SyncAll<true>();
+            CopyExpert(masters, rank, false, lane, lanes);
+        }
+        if (lane == 0 && changed) {
             Fence<HardEvent::S_MTE3>();
             DataCopy(Global<int32_t>(resident), tags, ranks);
         }
