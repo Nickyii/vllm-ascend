@@ -26,6 +26,62 @@ asynchronous worker, and rearrangement lifecycle. Ascend adds the STAIR policy
 (the default policy on Ascend), the HIXL and Gloo movement adapters, and the
 `load_collection_phase` extension.
 
+### Realtime placement inside CANN MegaMoE on Atlas A3
+
+This experimental path uses the current prefill batch and keeps primary experts fixed.
+The router still computes logical top-k IDs and scores. A single mixed AIC/AIV
+kernel then computes per-source histograms, exchanges them through the MC2 group,
+selects replicas, allocates per-source quotas and maps logical IDs to physical slots.
+It runs the installed A3 MegaMoE dispatch, both expert projections, activation and
+combine in that same launch. The selection of logical experts and their scores is
+unchanged.
+
+Each rank reserves one spare per MoE layer. An owner stripes outgoing W8A8
+weights and scales across vector cores. A receiver waits for its incoming writes
+and copies the row from the peer window into its local spare. A matching tag
+lets the same layer reuse the row in a later step. Decode rows go to primary
+experts. Padding does not contribute to prefill load. The plan stays on the
+device and the fused backend does not start an HIXL transfer worker.
+
+Build vLLM Ascend against an A3 CANN installation that includes the arch22
+MegaMoE and Catlass headers. The build creates `realtime_eplb_mega_ops` alongside
+the standalone realtime operators. The operator depends on the installed CANN
+device templates and tiling layout. Rebuild against the target CANN version and
+run the numerical check before serving.
+
+The following example uses a single TP group over 16 ranks and sequence parallelism.
+
+```bash
+vllm serve "$MODEL" \
+    --tensor-parallel-size 16 --enable-expert-parallel --enforce-eager \
+    --max-num-batched-tokens 16384 --quantization ascend --enable-eplb \
+    --eplb-config '{"num_redundant_experts":16,"communicator":"hixl"}' \
+    --additional-config '{"enable_flashcomm1":true,"enable_fused_mc2":2,"eplb_config":{"mode":"realtime"}}'
+```
+
+The communicator value satisfies the EPLB configuration contract. With
+`enable_fused_mc2=2`, the fused operator moves replicas via the MegaMoE peer
+window. Set it to `0` for standalone realtime EPLB. To use native MegaMoE,
+disable EPLB and remove both EPLB configuration sections.
+
+The fused implementation requires eager execution, identical ordered TP, EP
+and MC2 groups, linear placement, BF16 activations, routed W8A8 NZ weights,
+packed INT64 scales and standard SwiGLU. The layout accepts EP8 or EP16, up to
+256 logical experts, top-k up to 8 and at most 1024 rows per rank. The hidden
+size and combined gate/up width must be multiples of 512. The numerical test
+below exercises EP16. Check available KV cache capacity after allocating spare
+rows and workspace.
+
+```bash
+torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
+```
+
+The check compares valid outputs with native MegaMoE and validates the physical
+assignments against standalone Solve. It exercises uniform loads, single and
+multiple hot owners, resident hits, replacements and padding. Layer timings are
+diagnostic. Measure the target serving workload separately because cold transfers
+can exceed the saved compute time when skew is small.
+
 ### Constraints and Limitations
 
 #### Models
