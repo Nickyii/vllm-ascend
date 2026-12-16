@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Numerical EP test. Run with torchrun on one A3 supernode, one process per device."""
+
+import json
+import os
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+import torch_npu
+from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe, mega_moe
+
+from vllm_ascend.distributed.eplb import realtime_mega_moe as runtime_module
+from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeExecution, MegaMoeLayout
+
+
+def make_views(shape, rank, device):
+    generator = torch.Generator().manual_seed(rank + 1)
+    parts = []
+    for dims in ((shape.hidden, shape.width), (shape.width // 2, shape.hidden)):
+        raw = torch.randint(-4, 5, (shape.slots, *dims), generator=generator, dtype=torch.int8)
+        raw[-1].zero_()
+        parts.append([torch_npu.npu_format_cast(w.to(device), 29) for w in raw])
+    for n in (shape.width, shape.hidden):
+        raw = torch.rand((shape.slots, n), generator=generator).mul_(0.002).add_(0.005)
+        raw[-1].zero_()
+        parts.append(list(raw.view(torch.int32).long().to(device).unbind(0)))
+    return tuple(parts)
+
+
+def logical_ids(m, rank, layout, hot):
+    # A single hot expert, plus distinct round-robin background routes.
+    experts = layout.ranks * (layout.slots - 1)
+    rows = torch.arange(m)[:, None] + m * rank
+    rest = (rows * 7 + torch.arange(layout.topk - 1)) % (experts - 1)
+    return torch.cat((torch.full_like(rows, hot), rest + (rest >= hot)), dim=1).int()
+
+
+def check_quota(m, layout, device, case, hot, valid, routed, logical, rank):
+    loads = []
+    masters = layout.slots - 1
+    for peer in range(layout.ranks):
+        ids = logical_ids(m, peer, layout, hot)
+        if case == "padded" and peer == layout.ranks - 1:
+            ids = ids[:-15]
+        loads.append(torch.bincount(ids.flatten(), minlength=masters * layout.ranks))
+    loads = torch.stack(loads).int().to(device)
+    stride = layout.ranks if layout.ranks % 16 == 0 else 32
+    plan = torch.empty(3 * stride + 1, dtype=torch.int32, device=device)
+    result = torch.ops._C_ascend.npu_realtime_eplb_solve_into_transfer_plan(loads, rank, 1.1, 1024, 1, plan)
+    n = result[5].cpu().flatten()
+    hosts = result[6].cpu()
+    local = result[8].cpu()
+    destinations = layout.ranks * layout.slots
+    counts = torch.bincount(
+        (logical[valid] * destinations + routed[valid]).flatten(), minlength=n.numel() * destinations
+    ).view(n.numel(), destinations)
+    expected = torch.zeros_like(counts)
+    selected = torch.arange(layout.ranks)[None, :] < n[:, None]
+    expected.scatter_add_(1, hosts.long(), local.long() * selected)
+    return int((expected != counts).sum())
+
+
+def measure(impl, sym, x, logical, scores, mask, active, views, group):
+    def elapsed(cold):
+        times = []
+        for _ in range(9):
+            if cold:
+                impl.tags.fill_(-1)
+            start = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            start.record()
+            impl.run(0, sym, x, logical, scores, mask, active, views)
+            end.record()
+            times.append((start, end))
+        torch.npu.synchronize()
+        return [round(s.elapsed_time(e) * 1000, 2) for s, e in times]
+    # Diagnostic layer timings only, outside the serving benchmark.
+    dist.barrier(group)
+    return {"miss_us": elapsed(True), "hit_us": elapsed(False)}
+
+
+def main():
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(rank)
+    torch.npu.config.allow_internal_format = True
+    device = torch.device("npu", rank)
+    dist.init_process_group("hccl")
+    group = dist.new_group(backend="hccl")
+    group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
+    world = dist.get_world_size()
+    layout = MegaMoeLayout(world, 128 // world + 1, 8, 4096, 3072, 1024)
+    sym = get_symm_buffer_for_mega_moe(
+        group, layout.slots * world, layout.capacity, layout.topk, layout.hidden, layout.width // 2,
+        dispatch_quant_mode=2, dispatch_quant_out_dtype=258,
+    )
+    if rank == 0:
+        print("context", sym.ccl_buffer_size, sym.context.shape, sym.context.dtype, flush=True)
+    impl = MegaMoeExecution(layout, 1, 1024, device)
+    torch.ops.load_library(str(Path(runtime_module.__file__).resolve().parents[2] / "librealtime_eplb_ops.so"))
+    views = make_views(layout, rank, device)
+    if rank == 0:
+        print("ready", impl.cores, layout, flush=True)
+    masters = layout.slots - 1
+    for case, m, hot, prefill in (
+        ("primary", 33, 0, False), ("cold", 512, 0, True), ("hit", 512, 0, True),
+        ("replace", 512, masters, True), ("padded", 1024, 3, True),
+    ):
+        gen = torch.Generator().manual_seed(100 + rank)
+        x = torch.randn((m, layout.hidden), generator=gen).bfloat16().to(device)
+        ids = logical_ids(m, rank, layout, hot)
+        logical = ids.to(device)
+        primary = (ids + ids // masters).to(device)
+        scores = torch.rand((m, layout.topk), generator=gen).softmax(-1).to(device)
+        mask = torch.ones(m, dtype=torch.int8)
+        if case == "padded" and rank == world - 1:
+            mask[-15:] = 0
+        mask = mask.to(device)
+        active = mask.to(torch.uint8) if prefill else None
+        if rank == 0:
+            print("native", case, flush=True)
+        ref, ref_counts = mega_moe(
+            x, primary, scores, views[0], views[1], sym, l1_weights_sf=views[2], l2_weights_sf=views[3],
+            x_active_mask=mask, weight1_type=258, weight2_type=258,
+        )
+        torch.npu.synchronize()
+        if rank == 0:
+            print("mixed", case, flush=True)
+        out, tokens = impl.run(0, sym, x, logical, scores, mask, active, views)
+        torch.npu.synchronize()
+        routed = impl.workspace[: m * layout.topk * 4].view(torch.int32).cpu().reshape(ids.shape)
+        tags = impl.tags[0].cpu()
+        valid = mask.cpu().bool()
+        hosts = routed[valid] // layout.slots
+        slots = routed[valid] % layout.slots
+        inverse = torch.where(slots == masters, tags[hosts.long()], hosts * masters + slots)
+        err = (out.cpu().float()[valid] - ref.cpu().float()[valid]).abs()
+        checks = {
+            "case": case, "rank": rank, "mapped_wrong": int((inverse != ids[valid]).sum()),
+            "routes": int((slots == masters).sum()), "tags": tags.tolist(),
+            "nonfinite": int((~torch.isfinite(err)).sum()), "max_abs": err.max().item(),
+            "mean_abs": err.mean().item(), "output_max": ref.float().abs().max().item(),
+            "before": ref_counts.cpu().tolist(), "after": tokens.cpu().tolist(),
+        }
+        if prefill:
+            checks["quota_errors"] = check_quota(m, layout, device, case, hot, valid, routed, ids, rank)
+        if case == "hit":
+            checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
+        results = [None] * world
+        dist.all_gather_object(results, checks)
+        if rank == 0:
+            print(json.dumps(results), flush=True)
+        assert all(r["mapped_wrong"] == 0 and r["nonfinite"] == 0 for r in results)
+        assert all(r["max_abs"] <= 0.01 * max(0.1, r["output_max"]) for r in results)
+        assert all(r.get("quota_errors", 0) == 0 for r in results)
+        assert all(r["tags"] == results[0]["tags"] for r in results)
+        assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
+        assert (sum(r["routes"] for r in results) > 0) == prefill
+    dist.barrier()
+    if rank == 0:
+        print("EP_PROBE_OK", flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
