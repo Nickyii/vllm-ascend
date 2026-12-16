@@ -131,3 +131,45 @@ def test_realtime_preserves_deferred_topk(monkeypatch, enabled, deferred):
     else:
         runtime.replicated_topk.assert_not_called()
     assert layer.quant_method.apply.call_args.kwargs["topk_ids"] is (physical if enabled else ids)
+
+
+def test_realtime_megamoe_retains_logical_ids_and_masked_sp_shards():
+    runtime = RealtimeEplb.__new__(RealtimeEplb)
+    runtime.fused, runtime.min_tokens, runtime.tp_rank = True, 4, 1
+    runtime._masks = {}
+    runtime.set_batch_prefill_mask([5, 1], [5, 2], [0, 2], 8, "cpu")
+    ids = torch.tensor([[0, 1], [3, 7], [0, 2], [4, 1]], dtype=torch.int32)
+    kind = SimpleNamespace(name="FUSED_MC2")
+    mask = torch.tensor([True, True, False, False])
+    result, counts = runtime.route(0, ids, 4, 4, True, kind, mask, False, False, None)
+    assert result is ids and counts is None
+    assert runtime.active_rows.tolist() == [1, 0, 0, 0]
+    runtime.set_batch_dummy()
+    runtime.route(0, ids, 4, 4, True, kind, mask, True, False, None)
+    assert runtime.active_rows is None
+    with pytest.raises(ValueError, match="fall back"):
+        runtime.route(0, ids, 4, 4, True, SimpleNamespace(name="ALLTOALL"), mask, True, False, None)
+
+
+def test_realtime_megamoe_window_and_descriptor_limits():
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    layout = MegaMoeLayout(8, 5, 4, 1024, 1024, 64)
+    assert layout.window_offset >= 10 * 1024**2 + 64 * 4 * (3 * 1024 + 516)
+    assert layout.required_window_bytes >= layout.window_offset + sum(layout.view_sizes) + 2 * 1024**2
+    assert layout.workspace_bytes >= 64 * 8 * 4 * (4096 + 8)
+    views = [
+        [torch.empty(n // (1 if i < 2 else 8), dtype=torch.int8 if i < 2 else torch.int64) for _ in range(5)]
+        for i, n in enumerate(layout.view_sizes)
+    ]
+    tables = layout.descriptors(views)
+    for tensors, table in zip(views, tables, strict=True):
+        assert table[0] == 8
+        assert table[1:6] == [v.data_ptr() for v in tensors]
+    views[2][-1] = views[2][-1].float()
+    with pytest.raises(ValueError, match="Unexpected"):
+        layout.descriptors(views)
+    with pytest.raises(ValueError, match="1024"):
+        MegaMoeLayout(8, 5, 4, 1024, 1024, 1025)
+    with pytest.raises(ValueError, match="256"):
+        MegaMoeLayout(16, 18, 4, 1024, 1024, 64)

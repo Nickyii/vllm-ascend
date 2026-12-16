@@ -1409,8 +1409,11 @@ def _validate_realtime_eplb_config(config: VllmConfig) -> None:
     if p.eplb_config.log_balancedness:
         raise ValueError("Native windowed balancedness logging requires dynamic or static EPLB")
     extra = config.additional_config or {}
+    fused_mc2 = extra.get("enable_fused_mc2", 0)
+    if fused_mc2 == 2 and (p.data_parallel_size != 1 or ep_size not in (8, 16)):
+        raise ValueError("Realtime CANN MegaMoE currently requires a single TP group over EP8 or EP16")
     if (
-        extra.get("enable_fused_mc2", 0)
+        fused_mc2 not in (0, 2)
         or extra.get("expert_offload_config", {}).get("enabled", False)
         or extra.get("enable_force_eplb", False)
     ):

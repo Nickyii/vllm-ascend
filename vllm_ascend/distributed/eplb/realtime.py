@@ -81,9 +81,19 @@ class RealtimeEplb:
         self.min_tokens = options.min_replica_tokens
         self.histogram_max = options.full_histogram_max_tokens
         # An EP collective can only be replaced when every peer uses the same input batch.
+        from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+
+        self.fused = bool(get_ascend_config().enable_fused_mc2)
+        if self.fused:
+            from vllm_ascend.distributed.parallel_state import get_mc2_group
+
+            if not is_mega_moe_supported() or not self.one_source_group or group.ranks != get_mc2_group().ranks:
+                raise ValueError("Realtime MegaMoE requires the same ordered TP, EP, and MC2 group")
+            if any(layer.quant_type.name != "W8A8" for layer in layers):
+                raise ValueError("Realtime MegaMoE requires A3 W8A8 routed experts")
         self.counts = (
             EplbDispatchCountReuse.for_layout(self.rank, self.ranks, experts, self.slots, len(layers))
-            if self.one_source_group
+            if self.one_source_group and not self.fused
             else None
         )
         self.mask = None
@@ -92,12 +102,30 @@ class RealtimeEplb:
         self._masks = {}
         self.pending: Future | None = None
         self.resident = [None] * len(layers)
+        self.device = torch.device("npu", torch.npu.current_device())
+        self.mega = None
+        self.active_rows = None
+        if not self.fused:
+            self._init_transfers(group, layers)
+        for index, layer in enumerate(layers):
+            # Physical mapping is owned by one backend only.
+            layer.router.eplb_state = None
+            layer.realtime_eplb = (self, index)
+        logger.info(
+            "Realtime EPLB ready rank=%d layers=%d experts=%d slots/rank=%d backend=%s",
+            self.rank,
+            len(layers),
+            self.experts,
+            self.slots,
+            "mega_moe" if self.fused else "hixl",
+        )
+
+    def _init_transfers(self, group, layers):
         library = Path(__file__).resolve().parents[2] / "librealtime_eplb_ops.so"
         if not library.is_file():
             raise RuntimeError("Realtime EPLB requires the A3 native kernels from the vLLM-Ascend build")
         torch.ops.load_library(str(library))
         views = [tuple(layer.get_expert_weights()) for layer in layers]
-        self.device = torch.device("npu", torch.npu.current_device())
         self.plan_stride = _transfer_plan_stride(self.ranks)
         words = 3 * self.plan_stride + 1
         self.plans = [torch.empty(words, dtype=torch.int32, device=self.device) for _ in layers]
@@ -110,18 +138,6 @@ class RealtimeEplb:
         self.view_counts = [len(view) for view in views]
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eplb-read")
         self.reads = self.hits = self.solves = 0
-        for index, layer in enumerate(layers):
-            # The router supplies logical ids. The per-batch reroute below is
-            # the sole logical-to-physical mapping for this execution mode.
-            layer.router.eplb_state = None
-            layer.realtime_eplb = (self, index)
-        logger.info(
-            "Realtime EPLB ready rank=%d layers=%d experts=%d slots/rank=%d",
-            self.rank,
-            len(layers),
-            experts,
-            self.slots,
-        )
 
     def set_batch_prefill_mask(self, scheduled, prompt_len, computed, padded, device):
         mask = np.zeros(padded, dtype=np.uint8)
@@ -198,6 +214,25 @@ class RealtimeEplb:
         return pair
 
     def route(self, layer_index, ids, source_rows, padded_rows, is_sp, kind, mask, profile, short, full_loads):
+        if self.fused:
+            if kind.name != "FUSED_MC2":
+                raise ValueError("Realtime MegaMoE cannot fall back to a separate dispatch")
+            self.active_rows = None
+            if not profile and self.has_prefill and self.mask.numel() >= self.min_tokens:
+                # Follow the MC2 split, including SP padding. All ranks make the
+                # same collective decision even if their own shard is empty.
+                size = source_rows if is_sp else ids.shape[0]
+                key = ("mega", size, ids.shape[0])
+                if key not in self._masks:
+                    start = self.tp_rank * size
+                    active = self.mask[start : start + size]
+                    if active.numel() < ids.shape[0]:
+                        active = torch.nn.functional.pad(active, (0, ids.shape[0] - active.numel()))
+                    if mask is not None:
+                        active = active & mask[: ids.shape[0]].to(torch.uint8)
+                    self._masks[key] = active
+                self.active_rows = self._masks[key]
+            return ids, None
         # An idle DP peer still receives tokens from active peers and must enter their EP collectives.
         if profile or (self.one_source_group and not self.has_prefill):
             return ids + torch.div(ids, self.masters, rounding_mode="floor"), None
@@ -296,7 +331,23 @@ class RealtimeEplb:
             logger.exception("Realtime EPLB could not publish a completed expert READ")
             os._exit(1)
 
+    def apply_mega_moe(self, index, sym, x, ids, weights, mask, views):
+        if not self.fused:
+            raise RuntimeError("A standalone EPLB plan cannot be consumed by MegaMoE")
+        if self.mega is None:
+            from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeExecution, MegaMoeLayout
+
+            layout = MegaMoeLayout(
+                self.ranks, self.slots, ids.shape[1], x.shape[1], views[2][0].numel(), sym.num_max_tokens_per_rank
+            )
+            self.mega = MegaMoeExecution(layout, len(self.resident), self.min_tokens, self.device)
+            logger.info("Realtime MegaMoE mixed kernel rank=%d layout=%s window=%d", self.rank, layout, sym.ccl_buffer_size)
+        return self.mega.run(index, sym, x, ids, weights, mask, self.active_rows, views)
+
     def close(self):
+        if self.fused:
+            self.mega = None
+            return
         self.worker.shutdown(wait=True)
         try:
             self.wait_before_gmm()

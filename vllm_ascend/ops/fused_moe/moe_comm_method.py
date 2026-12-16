@@ -694,6 +694,20 @@ class FusedMC2CommImpl(MC2CommImpl):
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
+        realtime = getattr(layer, "realtime_eplb", None)
+        if realtime is not None:
+            if shared_kwargs or l1_bias is not None or l2_bias is not None or any(activation_kwargs.values()):
+                raise ValueError("Realtime MegaMoE currently supports routed W8A8 with standard SwiGLU")
+            runtime, index = realtime
+            return runtime.apply_mega_moe(
+                index,
+                self.mega_moe_symm_buffer,
+                fused_experts_input.hidden_states,
+                fused_experts_input.topk_ids,
+                topk_weights,
+                x_active_mask,
+                (weight1, weight2, weight_scales1, weight_scales2),
+            )
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
             fused_experts_input.topk_ids.to(torch.int32),
