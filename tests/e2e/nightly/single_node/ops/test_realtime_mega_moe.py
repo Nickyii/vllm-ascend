@@ -45,13 +45,24 @@ def logical_ids(m, rank, layout, hot):
     return torch.cat((torch.full_like(rows, hot), rest + (rest >= hot)), dim=1).int()
 
 
+def prefill_rows(m, case, rank, world):
+    active = torch.ones(m, dtype=torch.bool)
+    if case == "padded" and rank == world - 1:
+        active[-15:] = False
+    if case == "mixed":
+        # Simulate a decode-only peer plus interleaved decode and prefill.
+        active[::5] = False
+        if rank == world - 1:
+            active.zero_()
+    return active
+
+
 def check_quota(m, layout, device, case, hot, valid, routed, logical, rank):
     loads = []
     masters = layout.slots - 1
     for peer in range(layout.ranks):
         ids = logical_ids(m, peer, layout, hot)
-        if case == "padded" and peer == layout.ranks - 1:
-            ids = ids[:-15]
+        ids = ids[prefill_rows(m, case, peer, layout.ranks)]
         loads.append(torch.bincount(ids.flatten(), minlength=masters * layout.ranks))
     loads = torch.stack(loads).int().to(device)
     stride = layout.ranks if layout.ranks % 16 == 0 else 32
@@ -124,6 +135,8 @@ def main():
         ("hit", 512, 0, True),
         ("replace", 512, masters, True),
         ("padded", 1024, 3, True),
+        ("mixed", 512, 11, True),
+        ("under_minimum", 61, 0, True),
         ("even", 1024, -1, True),
         ("light", 1024, -2, True),
         ("multi", 1024, -6, True),
@@ -139,7 +152,8 @@ def main():
         if case == "padded" and rank == world - 1:
             mask[-15:] = 0
         mask = mask.to(device)
-        active = mask.to(torch.uint8) if prefill else None
+        selected = prefill_rows(m, case, rank, world)
+        active = selected.to(device=device, dtype=torch.uint8) if prefill else None
         if rank == 0:
             print("native", case, flush=True)
         ref, ref_counts = mega_moe(
@@ -167,21 +181,27 @@ def main():
         slots = routed[valid] % layout.slots
         inverse = torch.where(slots == masters, tags[hosts.long()], hosts * masters + slots)
         err = (out.cpu().float()[valid] - ref.cpu().float()[valid]).abs()
+        expected = torch.bincount(routed[valid].flatten(), minlength=world * layout.slots).int().to(device)
+        dist.all_reduce(expected)
+        expected = expected.view(world, layout.slots)[rank].cpu()
+        decode = valid & ~selected
         checks = {
             "case": case,
             "rank": rank,
             "mapped_wrong": int((inverse != ids[valid]).sum()),
+            "decode_moved": int((routed[decode] != primary.cpu()[decode]).sum()),
+            "count_errors": int((tokens.cpu() != expected).sum()),
             "routes": int((slots == masters).sum()),
             "tags": tags.tolist(),
             "nonfinite": int((~torch.isfinite(err)).sum()),
             "max_abs": err.max().item(),
             "mean_abs": err.mean().item(),
-            "output_max": ref.float().abs().max().item(),
+            "output_max": ref.cpu().float()[valid].abs().max().item(),
             "before": ref_counts.cpu().tolist(),
             "after": tokens.cpu().tolist(),
         }
         if prefill:
-            checks["quota_errors"] = check_quota(m, layout, device, case, hot, valid, routed, ids, rank)
+            checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank)
         if case in {"hit", "even", "light", "multi", "heavy"}:
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
         results = [None] * world
@@ -189,11 +209,13 @@ def main():
         if rank == 0:
             print(json.dumps(results), flush=True)
         assert all(r["mapped_wrong"] == 0 and r["nonfinite"] == 0 for r in results)
+        assert all(r["count_errors"] == 0 and r["decode_moved"] == 0 for r in results)
         assert all(r["max_abs"] <= 0.01 * max(0.1, r["output_max"]) for r in results)
         assert all(r.get("quota_errors", 0) == 0 for r in results)
         assert all(r["tags"] == results[0]["tags"] for r in results)
         assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
-        assert (sum(r["routes"] for r in results) > 0) == (prefill and case != "even")
+        expect_replica = prefill and case not in {"even", "under_minimum"}
+        assert (sum(r["routes"] for r in results) > 0) == expect_replica
     dist.barrier()
     if rank == 0:
         print("EP_PROBE_OK", flush=True)
