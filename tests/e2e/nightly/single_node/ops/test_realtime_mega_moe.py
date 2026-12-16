@@ -33,6 +33,14 @@ def logical_ids(m, rank, layout, hot):
     # A single hot expert, plus distinct round-robin background routes.
     experts = layout.ranks * (layout.slots - 1)
     rows = torch.arange(m)[:, None] + m * rank
+    if hot == -1:
+        return ((rows + torch.arange(layout.topk)) % experts).int()
+    if hot < -1:
+        generator = torch.Generator().manual_seed(m * rank + 1)
+        values = torch.rand((m, experts), generator=generator)
+        # Four different owner ranks, with intermediate load skew.
+        values[:, : 4 * (layout.slots - 1) : layout.slots - 1] += -hot * 0.05
+        return values.topk(layout.topk, dim=-1).indices.int()
     rest = (rows * 7 + torch.arange(layout.topk - 1)) % (experts - 1)
     return torch.cat((torch.full_like(rows, hot), rest + (rest >= hot)), dim=1).int()
 
@@ -63,7 +71,7 @@ def check_quota(m, layout, device, case, hot, valid, routed, logical, rank):
 
 
 def measure(impl, sym, x, logical, scores, mask, active, views, group):
-    def elapsed(cold):
+    def elapsed(cold, balance=True):
         times = []
         for _ in range(9):
             if cold:
@@ -71,14 +79,15 @@ def measure(impl, sym, x, logical, scores, mask, active, views, group):
             start = torch.npu.Event(enable_timing=True)
             end = torch.npu.Event(enable_timing=True)
             start.record()
-            impl.run(0, sym, x, logical, scores, mask, active, views)
+            impl.run(0, sym, x, logical, scores, mask, active if balance else None, views)
             end.record()
             times.append((start, end))
         torch.npu.synchronize()
         return [round(s.elapsed_time(e) * 1000, 2) for s, e in times]
+
     # Diagnostic layer timings only, outside the serving benchmark.
     dist.barrier(group)
-    return {"miss_us": elapsed(True), "hit_us": elapsed(False)}
+    return {"miss_us": elapsed(True), "hit_us": elapsed(False), "primary_us": elapsed(False, False)}
 
 
 def main():
@@ -92,8 +101,14 @@ def main():
     world = dist.get_world_size()
     layout = MegaMoeLayout(world, 128 // world + 1, 8, 4096, 3072, 1024)
     sym = get_symm_buffer_for_mega_moe(
-        group, layout.slots * world, layout.capacity, layout.topk, layout.hidden, layout.width // 2,
-        dispatch_quant_mode=2, dispatch_quant_out_dtype=258,
+        group,
+        layout.slots * world,
+        layout.capacity,
+        layout.topk,
+        layout.hidden,
+        layout.width // 2,
+        dispatch_quant_mode=2,
+        dispatch_quant_out_dtype=258,
     )
     if rank == 0:
         print("context", sym.ccl_buffer_size, sym.context.shape, sym.context.dtype, flush=True)
@@ -104,8 +119,15 @@ def main():
         print("ready", impl.cores, layout, flush=True)
     masters = layout.slots - 1
     for case, m, hot, prefill in (
-        ("primary", 33, 0, False), ("cold", 512, 0, True), ("hit", 512, 0, True),
-        ("replace", 512, masters, True), ("padded", 1024, 3, True),
+        ("primary", 33, 0, False),
+        ("cold", 512, 0, True),
+        ("hit", 512, 0, True),
+        ("replace", 512, masters, True),
+        ("padded", 1024, 3, True),
+        ("even", 1024, -1, True),
+        ("light", 1024, -2, True),
+        ("multi", 1024, -6, True),
+        ("heavy", 1024, -12, True),
     ):
         gen = torch.Generator().manual_seed(100 + rank)
         x = torch.randn((m, layout.hidden), generator=gen).bfloat16().to(device)
@@ -121,8 +143,17 @@ def main():
         if rank == 0:
             print("native", case, flush=True)
         ref, ref_counts = mega_moe(
-            x, primary, scores, views[0], views[1], sym, l1_weights_sf=views[2], l2_weights_sf=views[3],
-            x_active_mask=mask, weight1_type=258, weight2_type=258,
+            x,
+            primary,
+            scores,
+            views[0],
+            views[1],
+            sym,
+            l1_weights_sf=views[2],
+            l2_weights_sf=views[3],
+            x_active_mask=mask,
+            weight1_type=258,
+            weight2_type=258,
         )
         torch.npu.synchronize()
         if rank == 0:
@@ -137,15 +168,21 @@ def main():
         inverse = torch.where(slots == masters, tags[hosts.long()], hosts * masters + slots)
         err = (out.cpu().float()[valid] - ref.cpu().float()[valid]).abs()
         checks = {
-            "case": case, "rank": rank, "mapped_wrong": int((inverse != ids[valid]).sum()),
-            "routes": int((slots == masters).sum()), "tags": tags.tolist(),
-            "nonfinite": int((~torch.isfinite(err)).sum()), "max_abs": err.max().item(),
-            "mean_abs": err.mean().item(), "output_max": ref.float().abs().max().item(),
-            "before": ref_counts.cpu().tolist(), "after": tokens.cpu().tolist(),
+            "case": case,
+            "rank": rank,
+            "mapped_wrong": int((inverse != ids[valid]).sum()),
+            "routes": int((slots == masters).sum()),
+            "tags": tags.tolist(),
+            "nonfinite": int((~torch.isfinite(err)).sum()),
+            "max_abs": err.max().item(),
+            "mean_abs": err.mean().item(),
+            "output_max": ref.float().abs().max().item(),
+            "before": ref_counts.cpu().tolist(),
+            "after": tokens.cpu().tolist(),
         }
         if prefill:
             checks["quota_errors"] = check_quota(m, layout, device, case, hot, valid, routed, ids, rank)
-        if case == "hit":
+        if case in {"hit", "even", "light", "multi", "heavy"}:
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
         results = [None] * world
         dist.all_gather_object(results, checks)
@@ -156,7 +193,7 @@ def main():
         assert all(r.get("quota_errors", 0) == 0 for r in results)
         assert all(r["tags"] == results[0]["tags"] for r in results)
         assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
-        assert (sum(r["routes"] for r in results) > 0) == prefill
+        assert (sum(r["routes"] for r in results) > 0) == (prefill and case != "even")
     dist.barrier()
     if rank == 0:
         print("EP_PROBE_OK", flush=True)
