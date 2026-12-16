@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+#include "kernel_operator.h"
+#if defined(__CCE_AICORE__)
+#include "lib/matmul_intf.h"
+#define CATLASS_ARCH 2201
+#define DTYPE_TOPK_WEIGHTS float
+#include "mega_moe_tiling_a2a3.h"
+
+// Direct launches do not have an ACLNN-generated tiling loader.
+template <typename T>
+__aicore__ inline T LoadRealtimeTiling(GM_ADDR address)
+{
+    T value;
+    auto src = reinterpret_cast<const __gm__ uint32_t*>(address);
+    auto dst = reinterpret_cast<uint32_t*>(&value);
+    for (uint32_t i = 0; i < sizeof(T) / sizeof(uint32_t); ++i) {
+        dst[i] = src[i];
+    }
+    return value;
+}
+#define GET_TILING_DATA_WITH_STRUCT(type, value, address) auto value = LoadRealtimeTiling<type>(address)
+#include "mega_moe_arch22.h"
+#undef GET_TILING_DATA_WITH_STRUCT
+#include "realtime_mega_prologue.h"
+#endif
+
+extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
+    GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
+    GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__CCE_AICORE__)
+    using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, int8_t, bfloat16_t, false, false, true, false>;
+    if ASCEND_IS_AIV {
+        auto info = LoadRealtimeTiling<MegaMoeTilingDataQuant>(tiling);
+        vllm_ascend::mega::Prologue plan;
+        plan.Init(context, ids, prefill, descriptors, workspace, tags, info.common, minTokens, epoch, offset);
+        plan.Run();
+    }
+    Kernel op;
+    constexpr uint32_t stride = vllm_ascend::mega::kDescriptorBytes;
+    op.Init(context, x, workspace, weights, descriptors, descriptors + stride, descriptors + 2 * stride,
+            descriptors + 3 * stride, nullptr, nullptr, mask, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, out, tokens, workspace + vllm_ascend::mega::kPhaseBytes, tiling);
+    op.Process();
+#endif
+}
+
+extern "C" void launch_realtime_eplb_mega_moe(
+    uint32_t blocks, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* weights,
+    uint8_t* descriptors, uint8_t* mask, uint8_t* out, uint8_t* tokens, uint8_t* workspace, uint8_t* tiling,
+    uint8_t* prefill, uint8_t* tags, uint32_t minTokens, uint64_t epoch, uint64_t offset)
+{
+    realtime_eplb_mega_moe<<<blocks, nullptr, stream>>>(context, x, ids, weights, descriptors,
+                                                       mask, out, tokens, workspace, tiling,
+                                                       prefill, tags, minTokens, epoch, offset);
+}

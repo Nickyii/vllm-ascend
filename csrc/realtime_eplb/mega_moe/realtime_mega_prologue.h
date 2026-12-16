@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+#pragma once
+
+#include "realtime_eplb_solve.h"
+
+namespace vllm_ascend::mega {
+using namespace AscendC;
+
+constexpr uint32_t kDescriptorBytes = 512;
+constexpr uint32_t kCopyTile = 32 * 1024;
+constexpr uint32_t kPhaseBytes = 1 << 20;
+constexpr uint32_t kCacheLine = 64;
+constexpr uint32_t kControlStride = 32;  // int32 words per transfer column
+
+template <typename T>
+__aicore__ inline GlobalTensor<T> Global(GM_ADDR p)
+{
+    GlobalTensor<T> data;
+    data.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(p));
+    return data;
+}
+
+template <typename T>
+__aicore__ inline LocalTensor<T> Local(uint32_t offset, uint32_t size)
+{
+    return LocalTensor<T>(TPosition::VECCALC, offset, size);
+}
+
+template <HardEvent event>
+__aicore__ inline void Fence()
+{
+    SetFlag<event>(EVENT_ID0);
+    WaitFlag<event>(EVENT_ID0);
+}
+
+// The native A3 kernel owns both ends of its KFC window. Reserve a disjoint
+// area between its activation/result payload and its tail counters. All ranks
+// use an identical offset, including ranks with no active prefill tokens.
+struct Prologue {
+    HcclShmem<false> peers;
+    uint32_t lane, lanes, rank, ranks, rows, topK, experts, masters, hidden, width;
+    uint32_t begin, end, minTokens;
+    uint64_t epoch, windowOffset;
+    GM_ADDR ids;
+    GM_ADDR prefill;
+    GM_ADDR descriptors;
+    GM_ADDR partial;
+    GM_ADDR mapped;
+    GM_ADDR resident;
+    __gm__ int32_t* count;
+    __gm__ int32_t* expert;
+    __gm__ int32_t* src;
+    __gm__ int32_t* dst;
+    __gm__ int32_t* instances;
+    __gm__ int32_t* physical;
+    __gm__ int32_t* allocation;
+
+    __aicore__ inline void Init(GM_ADDR context, GM_ADDR logical, GM_ADDR active, GM_ADDR lists,
+                                GM_ADDR scratch, GM_ADDR tags, const MegaMoeA2A3TilingData& t,
+                                uint32_t minimum, uint64_t step, uint64_t offset)
+    {
+        peers.initShmem(reinterpret_cast<__gm__ Mc2Aclnn::Mc2MoeContext*>(context));
+        rank = peers.Rank();
+        ranks = t.worldSize;
+        lane = get_block_idx() + get_subblockid() * get_block_num();
+        lanes = get_block_num() * get_subblockdim();
+        rows = t.M;
+        topK = t.topK;
+        hidden = t.K;
+        width = t.N;
+        masters = t.expertPerRank - 1;
+        experts = masters * ranks;
+        minTokens = minimum;
+        epoch = step;
+        windowOffset = offset;
+        ids = logical;
+        prefill = active;
+        descriptors = lists;
+        resident = tags;
+        begin = rows * lane / lanes;
+        end = rows * (lane + 1) / lanes;
+        mapped = scratch;
+        partial = scratch + (1 << 16);
+        count = reinterpret_cast<__gm__ int32_t*>(scratch + (1 << 18));
+        expert = count + kControlStride;
+        src = expert + kControlStride;
+        dst = src + kControlStride;
+        instances = count + 8 * kControlStride;
+        physical = instances + experts;
+        allocation = physical + 2 * experts * ranks;
+    }
+
+    __aicore__ inline GM_ADDR Window(uint32_t peer)
+    {
+        return peers(peer) + windowOffset;
+    }
+
+    __aicore__ inline void Rendezvous(uint32_t phase)
+    {
+        // Dedicated epochs never advance the native MegaMoE barrier state.
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (lane < ranks) {
+            uint32_t base = phase * kControlStride * kCacheLine;
+            auto signal = reinterpret_cast<__gm__ int64_t*>(Window(lane) + base + rank * kCacheLine);
+            auto local = reinterpret_cast<__gm__ int64_t*>(Window(rank) + base + lane * kCacheLine);
+            gm_store(signal, static_cast<int64_t>(epoch));
+            gm_dcci(signal);
+            gm_signal_wait_until_eq_for_barrier(local, static_cast<int64_t>(epoch));
+        }
+        SyncAll<true>();
+    }
+
+    __aicore__ inline GM_ADDR Loads(uint32_t peer)
+    {
+        return Window(peer) + 2 * kControlStride * kCacheLine;
+    }
+
+    __aicore__ inline void Histogram()
+    {
+        auto routes = Local<int32_t>(0, 1024);
+        auto masks = Local<uint8_t>(4096, 1024);
+        auto histogram = Local<int32_t>(8192, experts);
+        Duplicate(histogram, 0, experts);
+        if (end > begin) {
+            EplbCopyGm2Ub(routes, Global<int32_t>(ids)[begin * topK], (end - begin) * topK);
+            EplbCopyU8Gm2Ub(masks, Global<uint8_t>(prefill)[begin], end - begin);
+        }
+        Fence<HardEvent::V_S>();
+        Fence<HardEvent::MTE2_S>();
+        for (uint32_t i = 0; i < end - begin; ++i) {
+            if (masks.GetValue(i) == 0) {
+                continue;
+            }
+            for (uint32_t k = 0; k < topK; ++k) {
+                uint32_t e = routes.GetValue(i * topK + k);
+                if (e < experts) {
+                    histogram.SetValue(e, histogram.GetValue(e) + 1);
+                }
+            }
+        }
+        Fence<HardEvent::S_MTE3>();
+        DataCopy(Global<int32_t>(partial)[lane * experts], histogram, experts);
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (lane < ranks) {
+            // Each sender owns one aligned row at every destination. Reuse
+            // the shard counts below to index each route within its expert.
+            auto parts = Local<int32_t>(16384, lanes * experts);
+            DataCopy(parts, Global<int32_t>(partial), lanes * experts);
+            Fence<HardEvent::MTE2_V>();
+            for (uint32_t j = 1; j < lanes; ++j) {
+                Add(parts, parts, parts[j * experts], experts);
+                PipeBarrier<PIPE_V>();
+            }
+            Fence<HardEvent::V_MTE3>();
+            DataCopy(Global<int32_t>(Loads(lane))[rank * experts], parts, experts);
+        }
+        Rendezvous(0);
+    }
+
+    __aicore__ inline void Solve()
+    {
+        if (lane == 0) {
+            TPipe pipe;
+            RealtimeEplbSolve solver(&pipe);
+            solver.Init(Loads(rank), count, expert, src, dst, dst + kControlStride, instances, physical,
+                        physical + experts * ranks, allocation, dst + 2 * kControlStride, dst + 3 * kControlStride,
+                        dst + 4 * kControlStride, ranks, experts, rank, 1100, minTokens, 1);
+            solver.Process();
+            PipeBarrier<PIPE_ALL>();
+            gm_dcci(count);
+            pipe.Destroy();
+        }
+        SyncAll<true>();
+    }
+
+    __aicore__ inline void Reroute(bool balance)
+    {
+        if (end == begin) {
+            return;
+        }
+        auto routes = Local<int32_t>(0, 1024);
+        auto masks = Local<uint8_t>(4096, 1024);
+        auto occurrence = Local<int32_t>(8192, experts);
+        auto parts = Local<int32_t>(16384, lanes * experts);
+        auto n = Local<int32_t>(98304, experts);
+        auto dest = Local<int32_t>(102400, experts * ranks);
+        auto quota = Local<int32_t>(122880, experts * ranks);
+        auto size = (end - begin) * topK;
+        EplbCopyGm2Ub(routes, Global<int32_t>(ids)[begin * topK], size);
+        if (balance) {
+            EplbCopyU8Gm2Ub(masks, Global<uint8_t>(prefill)[begin], end - begin);
+            if (lane > 0) {
+                DataCopy(parts, Global<int32_t>(partial), lane * experts);
+            }
+            DataCopy(n, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), experts);
+            DataCopy(dest, Global<int32_t>(reinterpret_cast<GM_ADDR>(physical)), ranks * experts);
+            DataCopy(quota, Global<int32_t>(reinterpret_cast<GM_ADDR>(allocation)), ranks * experts);
+            Duplicate(occurrence, 0, experts);
+            Fence<HardEvent::MTE2_V>();
+            for (uint32_t i = 0; i < lane; ++i) {
+                Add(occurrence, occurrence, parts[i * experts], experts);
+                PipeBarrier<PIPE_V>();
+            }
+            Fence<HardEvent::V_S>();
+        }
+        Fence<HardEvent::MTE2_S>();
+        for (uint32_t i = 0; i < size; ++i) {
+            uint32_t e = routes.GetValue(i);
+            if (e >= experts) {
+                continue;
+            }
+            int32_t pid = e + e / masters;
+            if (balance && masks.GetValue(i / topK) && n.GetValue(e) > 1) {
+                int32_t pos = occurrence.GetValue(e);
+                occurrence.SetValue(e, pos + 1);
+                for (int32_t j = 0; j < n.GetValue(e); ++j) {
+                    uint32_t slot = e * ranks + j;
+                    int32_t take = quota.GetValue(slot);
+                    if (pos < take) {
+                        pid = dest.GetValue(slot);
+                        break;
+                    }
+                    pos -= take;
+                }
+            }
+            routes.SetValue(i, pid);
+        }
+        Fence<HardEvent::S_MTE3>();
+        EplbCopyUb2Gm(Global<int32_t>(mapped)[begin * topK], routes, size);
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void CopyRow(GM_ADDR from, GM_ADDR to, uint32_t bytes)
+    {
+        auto buf = Local<uint8_t>(0, kCopyTile);
+        for (uint32_t offset = lane * kCopyTile; offset < bytes; offset += lanes * kCopyTile) {
+            uint32_t n = bytes - offset < kCopyTile ? bytes - offset : kCopyTile;
+            DataCopy(buf, Global<uint8_t>(from + offset), n);
+            Fence<HardEvent::MTE2_MTE3>();
+            DataCopy(Global<uint8_t>(to + offset), buf, n);
+            Fence<HardEvent::MTE3_MTE2>();
+        }
+    }
+
+    __aicore__ inline void CopyExpert(uint32_t index, uint32_t peer, bool push)
+    {
+        GM_ADDR slot = Window(peer) + kPhaseBytes;
+        uint32_t sizes[4] = {hidden * width, hidden * (width / 2), width * 8, hidden * 8};
+        for (uint32_t i = 0; i < 4; ++i) {
+            GM_ADDR row = GetTensorAddr<uint8_t>(index, descriptors + i * kDescriptorBytes);
+            CopyRow(push ? row : slot, push ? slot : row, sizes[i]);
+            slot += sizes[i];
+        }
+    }
+
+    __aicore__ inline void Move()
+    {
+        // The deterministic plan is replicated. A target receives at most
+        // one expert, and all sources maintain the same per-layer tag vector.
+        auto plan = Local<int32_t>(65536, kControlStride * 4);
+        auto tags = Local<int32_t>(69632, ranks);
+        DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
+        DataCopy(tags, Global<int32_t>(resident), ranks);
+        Fence<HardEvent::MTE2_S>();
+        int32_t transfers = plan.GetValue(0);
+        bool receive = false;
+        for (int32_t i = 0; i < transfers; ++i) {
+            int32_t e = plan.GetValue(kControlStride + i);
+            uint32_t owner = plan.GetValue(2 * kControlStride + i);
+            uint32_t target = plan.GetValue(3 * kControlStride + i);
+            if (tags.GetValue(target) != e) {
+                if (owner == rank) {
+                    CopyExpert(e % masters, target, true);
+                }
+                receive |= target == rank;
+                tags.SetValue(target, e);
+            }
+        }
+        Rendezvous(1);
+        if (receive) {
+            CopyExpert(masters, rank, false);
+        }
+        if (lane == 0) {
+            Fence<HardEvent::S_MTE3>();
+            DataCopy(Global<int32_t>(resident), tags, ranks);
+        }
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+    }
+
+    __aicore__ inline void Run()
+    {
+        if (prefill == nullptr) {
+            Reroute(false);
+            SyncAll<true>();
+            return;
+        }
+        Histogram();
+        Solve();
+        Reroute(true);
+        Move();
+    }
+};
+} // namespace vllm_ascend::mega

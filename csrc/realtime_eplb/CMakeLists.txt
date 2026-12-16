@@ -9,3 +9,5 @@ target_link_libraries(realtime_eplb_ops PRIVATE realtime_eplb_kernels ${TORCH_LI
 target_link_options(realtime_eplb_ops PRIVATE "-Wl,-rpath,$ORIGIN")
 add_dependencies(vllm_ascend_C realtime_eplb_ops)
 install(TARGETS realtime_eplb_ops realtime_eplb_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+
+add_subdirectory(mega_moe)
