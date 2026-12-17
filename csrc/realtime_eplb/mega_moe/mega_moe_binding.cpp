@@ -137,8 +137,7 @@ std::tuple<at::Tensor, at::Tensor> run(
     }
     auto out = at::empty_like(x);
     auto tokens = at::empty({slots}, ids.options());
-    auto current = c10_npu::getCurrentNPUStream();
-    auto stream = current.stream();
+    const auto current = c10_npu::getCurrentNPUStream();
     auto addr = [](const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     // Keep the task queue independent of Python tensor ownership. The NPU
     // allocator protects storage on this stream, including temporary casts.
@@ -159,15 +158,17 @@ std::tuple<at::Tensor, at::Tensor> run(
                          x.size(1) % 256 == 0 && !MegaMoeConfig::SupportsBatchedDispatch(
                              MegaMoeConfig::Platform::A3, x.size(1), width, slots * tags.numel(),
                              ids.size(1), tags.numel(), true);
-    at_npu::native::OpCommand cmd;
-    cmd.Name("realtime_eplb_mega_moe");
-    cmd.SetCustomHandler([=]() -> int {
+    auto submit = [=]() -> int {
+        // Only the ordered PTA callback may borrow the captured stream
+        // without draining the producer queue. The worker's current stream
+        // need not be the stream that produced the route tensors.
+        const aclrtStream stream = current.stream(false);
         launch_realtime_eplb_mega_moe(cores, stream, context_ptr, x_ptr, ids_ptr, weights_ptr, lists_ptr,
                                       mask_ptr, out_ptr, tokens_ptr, workspace_ptr, tiling_ptr, prefill_ptr,
                                       tags_ptr, min_tokens, epoch, offset, slices, indexed);
         return 0;
-    });
-    cmd.Run();
+    };
+    at_npu::native::OpCommand::RunOpApiV2("realtime_eplb_mega_moe", submit);
     for (const auto* t : {&x, &ids, &weights, &descriptors, &workspace, &tiling, &tags}) {
         c10_npu::NPUCachingAllocator::recordStream(t->storage().data_ptr(), current);
     }
