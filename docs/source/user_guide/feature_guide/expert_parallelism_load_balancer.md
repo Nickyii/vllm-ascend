@@ -119,9 +119,11 @@ MegaMoE, disable EPLB and remove both EPLB configuration sections.
 The fused implementation requires eager execution, matching ordered EP and
 MC2 groups, linear placement, BF16 activations and SwiGLU with an optional
 nonnegative clamp. TP groups must be contiguous ordered subgroups of EP.
-For DP2 with TP8, use an 8192-token scheduler budget per DP group. A peer
-with no local prefill contributes a zero mask so that all EP ranks participate
-in the same placement barriers and apply the global token threshold.
+For DP2 with TP8, an 8192-token scheduler budget per DP group requires
+1024 rows per rank. A 16384-token budget requires 2048 rows per rank on
+the packed path. A peer with no local prefill contributes a zero mask so
+all EP ranks participate in the same placement barriers and apply the
+global token threshold.
 
 Routed weights use NZ storage with packed INT64 scales. W4A8 additionally
 requires two FP32 compensation vectors. The six views share one completion
@@ -146,6 +148,15 @@ transfer can overlap dispatch. The extra workspace scales with the configured
 capacity. Both the chunk size and the placement decisions are private to the
 realtime operator.
 
+The packed planner also checks which spare already holds each selected
+expert. After computing the per-source quotas, it can move an assignment
+to an unused resident slot or exchange two destinations. Each target must
+fit the original planned peak, and an existing hit is preserved. The
+logical expert and the quota from each source stay the same. Rounding
+those quotas to whole tokens can still change the realized peak slightly.
+The planner reads the layer's tags on device and needs no additional
+weight storage or host synchronization.
+
 ```bash
 torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
 ```
@@ -155,7 +166,9 @@ the command. This tests the compensation vectors as well as both packed
 weight matrices and their scales.
 
 The check compares valid outputs with native MegaMoE and validates the physical
-assignments against standalone Solve. It checks the complete resident weights
+assignments against standalone Solve. For W4A8 the reference additionally
+applies the resident-slot rule and checks the planned peak, hit count and
+uniqueness of each target. The test checks the complete resident weights
 and scales against the owner. Cases cover uniform and skewed loads, cache hits,
 replacement, mixed prefill and decode, padding, activation clamping and shared
 experts. Use the same command with `--ablate` to compare early transfers with

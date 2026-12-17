@@ -79,7 +79,43 @@ def prefill_rows(m, case, rank, world):
     return active
 
 
-def check_quota(m, layout, device, case, hot, valid, routed, logical, rank):
+def remap_resident_hosts(result, hosts, tags, layout):
+    n = int(result[0].item())
+    experts, targets, quotas = [result[k].cpu().flatten().tolist()[:n] for k in (1, 3, 4)]
+    old = targets.copy()
+    owners = result[2].cpu().flatten().tolist()[:n]
+    loads = result[9].cpu().flatten().tolist()
+    peak = int(result[10].max().item())
+    for i, expert in enumerate(experts):
+        current = targets[i]
+        if tags[current] == expert:
+            continue
+        for alt in range(layout.ranks):
+            if tags[alt] != expert or loads[alt] + quotas[i] > peak:
+                continue
+            if alt in targets:
+                j = targets.index(alt)
+                if experts[j] == expert or loads[current] + quotas[j] > peak:
+                    continue
+                targets[j] = current
+            targets[i] = alt
+            break
+    assert len(set(targets)) == n
+    before_hits = sum(tags[r] == e for r, e in zip(old, experts, strict=True))
+    assert sum(tags[r] == e for r, e in zip(targets, experts, strict=True)) >= before_hits
+    after = loads.copy()
+    for src, dst, rows in zip(owners, targets, quotas, strict=True):
+        assert src != dst
+        after[src] -= rows
+        after[dst] += rows
+    assert max(after) <= peak
+    updated = hosts.clone()
+    for before, after in zip(old, targets, strict=True):
+        updated[hosts == (before + 1) * layout.slots - 1] = (after + 1) * layout.slots - 1
+    return updated
+
+
+def check_quota(m, layout, device, case, hot, valid, routed, logical, rank, previous):
     loads = []
     masters = layout.slots - 1
     for peer in range(layout.ranks):
@@ -92,6 +128,8 @@ def check_quota(m, layout, device, case, hot, valid, routed, logical, rank):
     result = torch.ops._C_ascend.npu_realtime_eplb_solve_into_transfer_plan(loads, rank, 1.1, 1024, 1, plan)
     n = result[5].cpu().flatten()
     hosts = result[6].cpu()
+    if layout.packed_int4:
+        hosts = remap_resident_hosts(result, hosts, previous.tolist(), layout)
     local = result[8].cpu()
     destinations = layout.ranks * layout.slots
     counts = torch.bincount(
@@ -394,6 +432,7 @@ def main():
         torch.npu.synchronize()
         if rank == 0:
             print("mixed", case, flush=True)
+        previous = impl.tags[index].cpu()
         out, tokens = impl.run(index, sym, x, logical, scores, mask, active, views, shared, activation)
         torch.npu.synchronize()
         routed = impl.workspace[: m * layout.topk * 4].view(torch.int32).cpu().reshape(ids.shape)
@@ -427,7 +466,7 @@ def main():
             "after": tokens.cpu().tolist(),
         }
         if prefill:
-            checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank)
+            checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank, previous)
         if case in {"hit", "even", "light", "multi", "heavy"} or case.startswith("sweep_"):
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
             if compact_sym is not None:

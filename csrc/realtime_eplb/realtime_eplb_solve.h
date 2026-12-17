@@ -128,7 +128,7 @@ public:
     }
 
     template <bool Fused = false>
-    __aicore__ inline void Process()
+    __aicore__ inline void Process(GM_ADDR resident = nullptr)
     {
         if (AscendC::GetBlockIdx() != 0) {
             return;
@@ -339,6 +339,11 @@ public:
         auto bestSlot = bestSlotBuf_.Get<int32_t>();
         auto replicaPid = workSBuf_.Get<int32_t>();
         DecomposeLocal<Fused>(nInst, pid0, quota0, alloc0, bestE, bestT, bestQ, replicaAlloc, bestN);
+        if constexpr (Fused) {
+            if (resident != nullptr && bestN > 0) {
+                ReuseResidentTargets(resident, bestN);
+            }
+        }
         for (int32_t i = 0; i < bestN; ++i) {
             replicaPid.SetValue(i, bestT.GetValue(i) * static_cast<int32_t>(physicalPerRank_) +
                                        static_cast<int32_t>(masters_) + bestSlot.GetValue(i));
@@ -411,6 +416,67 @@ public:
     }
 
 private:
+    // Keep the solver's per-source split intact. The destination rank may
+    // change, provided both affected ranks still fit the original planned
+    // peak. All EP ranks own the same per-layer tags and visit slots in rank
+    // order. Never displace an existing hit or assign two experts to a slot.
+    __aicore__ inline void ReuseResidentTargets(GM_ADDR resident, int32_t count)
+    {
+        auto tags = afterBuf_.Get<int32_t>();
+        AscendC::GlobalTensor<int32_t> saved;
+        saved.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(resident));
+        AscendC::DataCopy(tags, saved, numRanks_);
+        auto owners = bestSBuf_.Get<int32_t>();
+        auto targets = bestTBuf_.Get<int32_t>();
+        auto experts = bestEBuf_.Get<int32_t>();
+        auto quotas = bestQBuf_.Get<int32_t>();
+        auto loads = rankBuf_.Get<int32_t>();
+        auto post = excessBuf_.Get<int32_t>();
+        auto occupant = slotBuf_.Get<int32_t>();
+        for (uint32_t r = 0; r < numRanks_; ++r) {
+            post.SetValue(r, loads.GetValue(r));
+            occupant.SetValue(r, -1);
+        }
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t owner = owners.GetValue(i);
+            const int32_t target = targets.GetValue(i);
+            const int32_t rows = quotas.GetValue(i);
+            post.SetValue(owner, post.GetValue(owner) - rows);
+            post.SetValue(target, post.GetValue(target) + rows);
+            occupant.SetValue(target, i);
+        }
+        int32_t peak = 0;
+        for (uint32_t r = 0; r < numRanks_; ++r) {
+            const int32_t rows = post.GetValue(r);
+            peak = rows > peak ? rows : peak;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t expert = experts.GetValue(i);
+            const int32_t dest = targets.GetValue(i);
+            if (tags.GetValue(dest) == expert) {
+                continue;
+            }
+            for (uint32_t r = 0; r < numRanks_; ++r) {
+                if (tags.GetValue(r) != expert || loads.GetValue(r) + quotas.GetValue(i) > peak) {
+                    continue;
+                }
+                const int32_t other = occupant.GetValue(r);
+                if (other >= 0) {
+                    if (experts.GetValue(other) == expert || loads.GetValue(dest) + quotas.GetValue(other) > peak) {
+                        continue;
+                    }
+                    targets.SetValue(other, dest);
+                }
+                occupant.SetValue(dest, other);
+                occupant.SetValue(r, i);
+                targets.SetValue(i, r);
+                break;
+            }
+        }
+    }
+
     __aicore__ inline void PrepareTargetOrder(const AscendC::LocalTensor<int32_t>& rankLoads)
     {
         auto sources = orderBuf_.Get<int32_t>();

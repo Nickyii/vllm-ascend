@@ -220,7 +220,7 @@ struct Prologue {
         solver.Init(Loads(rank), count, expert, src, dst, dst + kControlStride, instances, physical,
                     physical + experts * ranks, allocation, dst + 2 * kControlStride, dst + 3 * kControlStride,
                     dst + 4 * kControlStride, ranks, experts, rank, 1100, minTokens, 1);
-        solver.Process<true>();
+        solver.Process<true>(packed ? resident : nullptr);
         PipeBarrier<PIPE_ALL>();
         gm_dcci(count);
         pipe.Destroy();
