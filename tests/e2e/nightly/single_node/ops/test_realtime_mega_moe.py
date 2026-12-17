@@ -86,20 +86,21 @@ def remap_resident_hosts(result, tags, layout):
     owners = result[2].cpu().flatten().tolist()[:n]
     loads = result[9].cpu().flatten().tolist()
     peak = int(result[10].max().item())
-    for i, expert in enumerate(experts):
-        current = targets[i]
-        if tags[current] == expert:
-            continue
-        for alt in range(layout.ranks):
-            if tags[alt] != expert or loads[alt] + quotas[i] > peak:
+    for bound in (peak, peak + peak // 16):
+        for i, expert in enumerate(experts):
+            current = targets[i]
+            if tags[current] == expert:
                 continue
-            if alt in targets:
-                j = targets.index(alt)
-                if experts[j] == expert or loads[current] + quotas[j] > peak:
+            for alt in range(layout.ranks):
+                if tags[alt] != expert or loads[alt] > peak or loads[alt] + quotas[i] > bound:
                     continue
-                targets[j] = current
-            targets[i] = alt
-            break
+                if alt in targets:
+                    j = targets.index(alt)
+                    if experts[j] == expert or loads[current] + quotas[j] > bound:
+                        continue
+                    targets[j] = current
+                targets[i] = alt
+                break
     assert len(set(targets)) == n
     before_hits = sum(tags[r] == e for r, e in zip(old, experts, strict=True))
     assert sum(tags[r] == e for r, e in zip(targets, experts, strict=True)) >= before_hits
@@ -108,7 +109,7 @@ def remap_resident_hosts(result, tags, layout):
         assert src != dst
         after[src] -= rows
         after[dst] += rows
-    assert max(after) <= peak
+    assert max(after) <= peak + peak // 16
     return owners, experts, targets, quotas, after
 
 
@@ -121,12 +122,19 @@ def packed_quota_reference(loads, layout, rank, result, tags, minimum):
     for src, e, dst, rows in zip(owners, experts, targets, quotas, strict=True):
         primary[e] -= rows
         cold[src] += int(tags[dst] != e)
-    limit = max(after) + max(after) // 16
-    for i, (s, e, d) in enumerate(zip(owners, experts, targets, strict=True)):
-        a = after[s] + (128 + 512 * cold[s] if cold[s] else 0) + primary[e] // 4
-        b = after[d] + quotas[i] * 3 // 8 - 384 + (448 * cold[s] if tags[d] != e else 0)
-        step = ((3 * abs(a - b) + 256) // 512) * (64 if a >= b else -64)
-        delta = min(limit - after[d], primary[e] - 1, max(step, after[s] - limit, minimum - quotas[i]))
+    peak = int(result[10].max().item())
+    limit = peak + peak // 16
+    pads = [sum((-n) % 64 for n in primary[start : start + masters]) for start in range(0, len(primary), masters)]
+    for i in list(range(len(experts))) + list(reversed(range(len(experts)))):
+        s, e, d = owners[i], experts[i], targets[i]
+        a = after[s] + (128 + 512 * cold[s] if cold[s] else 0) + primary[e] // 4 + pads[s]
+        b = after[d] + quotas[i] * 3 // 8 - 384 + (448 * cold[s] if tags[d] != e else 0) + pads[d] + (-quotas[i]) % 64
+        step = ((3 * abs(a - b) + 256) // 512) * (64 if a >= b else -64) + (-quotas[i]) % 64
+        delta = min(
+            limit - after[d],
+            primary[e] - 1,
+            max(step, after[s] - limit, minimum - quotas[i]),
+        )
         primary[e] -= delta
         quotas[i] += delta
         after[s] -= delta

@@ -157,20 +157,24 @@ ping-pong buffer. Longer rows use the original tiled loop. CMake checks the
 toolkit headers before generating these private specializations in the build
 directory. Installed CANN headers and the native operator stay unchanged.
 
-The packed W4A8 planner first looks for resident copies of the selected
-experts. It can reuse an idle spare or exchange two destinations while
-preserving existing hits and the planned peak. Once destinations are final,
-it estimates the work at each end of a transfer in 64-token units (128
-packed GMM rows on A3). The estimate accounts for pending sends per owner,
-resident weights and late projection work. These costs are empirical.
+On A3, the W4A8 projection packs two rows per token. Each 128-row tile
+therefore covers 64 tokens. The planner counts unused rows in the final
+tile of each primary as it accumulates load. It updates the estimate
+after allocating replicas, then checks for resident copies. It tries
+idle slots and destination swaps within the planned peak first. A
+second pass allows up to 1/16 above that original peak. Both passes
+preserve existing hits.
 
-The planner adjusts the split between each primary and its selected replica
-within a limit of 1/16 above the planned peak after placement. It retains
-at least one row on the primary and respects the configured minimum per
-replica. It then assigns local rows first and apportions the rest by source.
-Integer rounding can change the realized peak slightly. All logical top-k
-choices are preserved. This uses the existing device scratch buffers and
-adds no host synchronization or extra weight storage.
+The planner then revisits each split in forward and reverse order to
+account for replicas sharing an owner. It estimates time from padded
+work, pending sends, weight residency and late projection work, using
+empirical coefficients. It favors full tiles while keeping at least one
+row on the primary and the configured minimum on each replica. Placement
+and quota adjustment share the same peak limit. Local rows are assigned
+first, then the remaining quota is apportioned by source. Integer rounding
+can shift the realized peak slightly. The planner preserves logical top-k
+choices and reuses device scratch space without adding a host wait or a
+weight slot.
 
 ```bash
 torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
