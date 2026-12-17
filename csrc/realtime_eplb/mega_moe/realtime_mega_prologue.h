@@ -496,19 +496,27 @@ struct Prologue {
         SyncAll<true>();
     }
 
+    // Stage a packed spare one group before use. Its token rows can then
+    // use the full AIV team, including the lanes that filled the spare.
+    __aicore__ inline uint32_t ReceiveGroup() const
+    {
+        return (packed && masters > slices + 1) ? masters - 1 : masters;
+    }
+
+    __aicore__ inline bool Moving(uint32_t group) const
+    {
+        return (fanout != 0 && group > 0 && group <= slices) || (receive && group == ReceiveGroup());
+    }
+
     // Only non-token lanes borrow the low 64 KiB of UB. INT8 dispatch
     // owns two ping-pong credits across groups. INT4 preprocessing owns
     // its events inside the token lanes, so no credits exist here.
     __aicore__ inline void Transfer(uint32_t group)
     {
-        if (lane < ranks) {
+        if (lane < ranks || !Moving(group)) {
             return;
         }
-        const bool push = fanout && group > 0 && group <= slices;
-        const bool pull = receive && group == masters;
-        if (!push && !pull) {
-            return;
-        }
+        const bool push = group <= slices;
         if (!packed) {
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);

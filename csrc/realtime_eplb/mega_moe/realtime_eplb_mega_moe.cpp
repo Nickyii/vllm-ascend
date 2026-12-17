@@ -102,7 +102,9 @@ __aicore__ inline void RunRealtimeMegaMoe(
 #endif
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
     if ASCEND_IS_AIV {
-        if (plan.slices != 0 && (plan.fanout != 0 || plan.receive)) {
+        // Packed routing can also lend idle transfer lanes to a resident
+        // replica. Keep the compact, primary-only path on the original schedule.
+        if (plan.slices != 0 && (plan.fanout != 0 || plan.receive || (Packed && !primaryLayout))) {
             op.placement = &plan;
         }
     }

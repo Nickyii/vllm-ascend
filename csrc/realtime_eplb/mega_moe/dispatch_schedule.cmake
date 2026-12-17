@@ -23,6 +23,41 @@ string(REPLACE "#include \"a2_routing_helpers.hpp\""
 string(REPLACE "uint32_t dispatchExpertBatch{1};"
     "vllm_ascend::mega::Prologue* placement{nullptr};\n        uint32_t dispatchExpertBatch{1};"
     dispatch "${dispatch}")
+# A packed spare can receive most of its quota from one source. In groups
+# without a local weight transfer the spare lanes share each source's
+# conversion work. Keep exactly the same row offsets, including scales.
+string(REPLACE [=[int32_t& pingpongIdx)
+    {
+        for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {]=]
+    [=[int32_t& pingpongIdx)
+    {
+        int32_t sourceLane = coreIdx;
+        int32_t stripe = 0;
+        int32_t stripes = 1;
+        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+            if (params.placement && !params.placement->Moving(groupIdx)) {
+                sourceLane = coreIdx % params.EP;
+                stripe = coreIdx / params.EP;
+                stripes = (coreNum + params.EP - 1 - sourceLane) / params.EP;
+            }
+        }
+        for (int32_t dstEpIdx = sourceLane; dstEpIdx < params.EP; dstEpIdx += coreNum) {]=]
+    dispatch "${dispatch}")
+string(REPLACE "GM_ADDR otherRankPtr = shmem(0, dstEpIdx);"
+    [=[if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+                    if (stripes > 1) {
+                        const uint32_t first = rows * stripe / stripes;
+                        rows = rows * (stripe + 1) / stripes - first;
+                        if (rows == 0) { continue; }
+                        rowStartInGroup += first;
+                        rowStart += first;
+                        rowSrc += first;
+                    }
+                }
+                GM_ADDR otherRankPtr = shmem(0, dstEpIdx);]=] dispatch "${dispatch}")
+if(NOT dispatch MATCHES "placement->Moving" OR NOT dispatch MATCHES "rowStartInGroup [+]= first")
+    message(FATAL_ERROR "Missing A3 packed receive partition")
+endif()
 string(REPLACE "PullRecvExpertRows(params, groupIdx, prevGroupSum1, pingpongIdx);"
     "PullRecvExpertRows(params, groupIdx, prevGroupSum1, pingpongIdx);\n                if (params.placement) { params.placement->Transfer(groupIdx); }"
     dispatch "${dispatch}")

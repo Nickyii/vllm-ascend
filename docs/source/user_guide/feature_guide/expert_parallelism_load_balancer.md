@@ -63,9 +63,16 @@ first primary group to GMM1, the remaining vector cores stripe both weight
 matrices, their scales and any compensation vectors across the next four
 groups. They write directly to the target rank's peer window. The sender
 publishes the transfer epoch after the last stripe passes the dispatch
-barrier. Only the receiving spare group waits for that epoch.
-It copies the row into the local spare before dispatch releases that group to
-GMM1. The kernel uses the existing AIV barriers and AIV-to-AIC readiness flags.
+barrier. Only a rank that needs a new spare waits for this epoch.
+W4A8 stages the incoming weights during the last primary group when it
+follows all send stripes. Otherwise the receiver stages them during the spare
+group. In both cases the weights are ready before GMM1 uses that spare.
+
+In W4A8 groups without a local transfer, the other vector cores also pull
+tokens and convert INT8 rows to INT4. They partition each source rank's rows
+into disjoint intervals and apply the same offsets to the token scales.
+This retains the physical row order even when one source supplies most of a
+replica's quota. The kernel uses the existing AIV barriers and AIV-to-AIC readiness flags.
 It does not launch a second stream or synchronize the host for each layer.
 
 When replicas are active on the ordinary W8A8 path, both core types already
