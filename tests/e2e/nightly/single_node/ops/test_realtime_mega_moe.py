@@ -114,6 +114,45 @@ def measure(impl, sym, x, logical, scores, mask, active, views, group):
     return {"miss_us": elapsed(True), "hit_us": elapsed(False), "primary_us": elapsed(False, False)}
 
 
+def measure_native_controls(sym, compact_sym, x, logical, primary, scores, mask, views, reference, counts):
+    """Time the installed kernel with and without the spare, on the same logical routes."""
+    plain = tuple([*column[:-1]] for column in views)
+
+    def launch(buffer, routed, weights):
+        return mega_moe(
+            x,
+            routed,
+            scores,
+            weights[0],
+            weights[1],
+            buffer,
+            l1_weights_sf=weights[2],
+            l2_weights_sf=weights[3],
+            x_active_mask=mask,
+            weight1_type=258,
+            weight2_type=258,
+        )
+
+    controls = {"native_us": (compact_sym, logical, plain), "native_spare_us": (sym, primary, views)}
+    times = {name: [] for name in controls}
+    for parameters in controls.values():
+        y, bins = launch(*parameters)
+        torch.testing.assert_close(y, reference, rtol=0, atol=0)
+        torch.testing.assert_close(bins, counts[: bins.numel()], rtol=0, atol=0)
+    torch.npu.synchronize()
+    dist.barrier(sym.group)
+    for index in range(12):
+        for name in controls if index % 2 == 0 else reversed(controls):
+            start = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            start.record()
+            launch(*controls[name])
+            end.record()
+            times[name].append((start, end))
+    torch.npu.synchronize()
+    return {name: [round(a.elapsed_time(b) * 1000, 2) for a, b in events] for name, events in times.items()}
+
+
 def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, profile_dir=None, repetitions=12):
     """Matched miss/hit samples. Keep reset and result transfers outside the events."""
     rank = dist.get_rank(group)
@@ -190,6 +229,7 @@ def main():
     """Check the native result, then validate routing, quotas and the resident row on all peers."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--ablate", action="store_true")
+    parser.add_argument("--native-controls", action="store_true", help="Time native compact and spare layouts")
     parser.add_argument("--profile-dir")
     parser.add_argument("--profile-case", choices=("hit", "light", "multi", "heavy"), default="multi")
     parser.add_argument("--repetitions", type=int, default=12, help="Paired schedule samples per load pattern")
@@ -221,6 +261,20 @@ def main():
     )
     if rank == 0:
         print("context", sym.ccl_buffer_size, sym.context.shape, sym.context.dtype, flush=True)
+    compact_sym = None
+    if args.native_controls:
+        compact_group = dist.new_group(backend="hccl")
+        compact_group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
+        compact_sym = get_symm_buffer_for_mega_moe(
+            compact_group,
+            experts,
+            layout.capacity,
+            layout.topk,
+            layout.hidden,
+            layout.width // 2,
+            dispatch_quant_mode=2,
+            dispatch_quant_out_dtype=258,
+        )
     impl = MegaMoeExecution(layout, 5, 1024, device)
     torch.ops.load_library(str(Path(runtime_module.__file__).resolve().parents[2] / "librealtime_eplb_ops.so"))
     views = make_views(layout, rank, device)
@@ -349,6 +403,10 @@ def main():
             checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank)
         if case in {"hit", "even", "light", "multi", "heavy"} or case.startswith("sweep_"):
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
+            if compact_sym is not None:
+                checks.update(
+                    measure_native_controls(sym, compact_sym, x, logical, primary, scores, mask, views, ref, ref_counts)
+                )
         if args.ablate and case in {"hit", "light", "multi", "heavy"}:
             checks["pipeline_us"] = compare_schedules(
                 impl,
@@ -382,6 +440,8 @@ def main():
     dist.barrier()
     if rank == 0:
         print("EP_PROBE_OK", flush=True)
+    if compact_sym is not None:
+        compact_sym.destroy()
     sym.destroy()
     dist.destroy_process_group(group)
     dist.destroy_process_group()
