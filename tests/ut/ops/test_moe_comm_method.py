@@ -164,6 +164,8 @@ class TestMoECommMethod(TestBase):
         # A routed layer can have no activation kwargs when the shared
         # communicator is initialized before its MegaMoE activation metadata.
         # Fall back to the communicator's resolved kwargs in that case.
+        # Use a real layer so optional EPLB hooks are absent until attached.
+        fused_input.layer = torch.nn.Module()
         fused_input.layer.mega_moe_activation_kwargs = None
         weights = MoEWeights(w1=[torch.zeros(8, 16)], w2=[torch.zeros(16, 8)])
 
@@ -239,6 +241,7 @@ class TestMoECommMethod(TestBase):
         inp.topk_ids = torch.zeros(2, 2, dtype=torch.int32)
         inp.topk_weights = torch.ones(2, 2)
         inp.quant.quant_type = QuantType.W4A8MXFP
+        inp.layer = torch.nn.Module()
         inp.layer.mega_moe_activation_kwargs = comm.mega_moe_activation_kwargs
         weights = MoEWeights(w1=[torch.empty(8, 8)], w2=[torch.empty(8, 8)])
         with (
