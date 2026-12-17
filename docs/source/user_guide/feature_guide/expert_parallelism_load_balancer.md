@@ -41,6 +41,20 @@ same layer reuse its weights and scales on a later step. Decode rows go to
 primary experts. Padding does not contribute to prefill load. The plan stays on
 the device and the fused backend does not start an HIXL transfer worker.
 
+One vector core plans the placement while the other cores prepare primary
+indices and shard prefixes. Only experts that can export a replica quota
+need a second look. For those experts, a compact table gives the cumulative
+quota and physical destination of each instance. The kernel corrects the
+affected assignments before starting dispatch.
+
+The verified A3 backend chooses an indexed dispatch path for non-batched
+calls with at least 128 rows and at most 4096 top-k entries per rank. It
+reserves the native bitmap and inverse maps separately from replica staging.
+For ordinary single-chunk dispatch the mapping cores pass corrected physical
+counts to the permute stage. If no replica receives work, the dispatch and
+GMM stages use the primary stride. A device flag hands this decision to the
+matrix cores. Resident weights stay available for the next step.
+
 On a verified A3 single-round, non-batched dispatch loop, the first EP vector
 cores pull tokens from the source ranks. After dispatch releases the first
 primary group to GMM1, the remaining vector cores stripe the two weight matrices
@@ -50,6 +64,12 @@ passes the dispatch barrier. Only the receiving spare group waits for that epoch
 It copies the row into the local spare before dispatch releases that group to
 GMM1. The kernel uses the existing AIV barriers and AIV-to-AIC readiness flags.
 It does not launch a second stream or synchronize the host for each layer.
+
+When replicas are active on the ordinary path, both core types already
+have the same per-expert receive counts. A rank can start its first activation
+pass once the leading experts account for the native target fraction of rows.
+The first pass never starts later in the expert list than the native group
+boundary. This adjustment changes neither placement nor token quotas.
 
 The build checks the installed template digests and generates private headers
 in the build directory. It leaves the system CANN installation unchanged.
@@ -81,11 +101,10 @@ vllm serve "$MODEL" \
 
 The communicator value satisfies the EPLB configuration contract. With
 `enable_fused_mc2=2`, the fused operator moves replicas via the MegaMoE peer
-window and the shared expert runs separately. Set `enable_fused_mc2=3` to
-request native shared-expert fusion. The existing native checks still require
-full local shared weights, matching activations and no separate output gate.
-Set it to `0` for standalone realtime EPLB. To use native MegaMoE, disable
-EPLB and remove both EPLB configuration sections.
+window and the shared expert runs separately. The realtime serving validator
+accepts `0` for standalone realtime EPLB and `2` for this mixed kernel.
+Shared-expert fusion is tested directly at the operator level. To use native
+MegaMoE, disable EPLB and remove both EPLB configuration sections.
 
 The fused implementation requires eager execution, identical ordered TP, EP
 and MC2 groups, linear placement, BF16 activations, routed W8A8 NZ weights,
@@ -114,8 +133,11 @@ trace of the four-owner case. For a single hot expert with multiple targets,
 use `--profile-case hit`. Set `--repetitions` to increase the default 12 pairs
 per load pattern. To change the layout, pass `--shape EXPERTS HIDDEN GATE_UP_WIDTH`.
 Use `--batch-sweep` to compare 256, 768 and 1024 rows per rank with two
-synthetic load distributions. Its primary-only control retains the spare
-and skips placement in the same kernel.
+synthetic load distributions. Its primary-only control skips placement in
+the same kernel and retains the allocated storage. Add `--native-controls`
+to compare the installed operator with and without an allocated spare on
+identical routes. The controls create separate communication groups and
+check their outputs and per-expert counts before timing.
 
 Measure the target serving workload separately. Cold transfers and placement
 can outweigh the compute savings when expert work is small or evenly spread.
