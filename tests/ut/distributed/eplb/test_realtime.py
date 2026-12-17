@@ -151,6 +151,23 @@ def test_realtime_megamoe_retains_logical_ids_and_masked_sp_shards():
         runtime.route(0, ids, 4, 4, True, SimpleNamespace(name="ALLTOALL"), mask, True, False, None)
 
 
+@pytest.mark.parametrize("capacity, topk", [(128, 8), (511, 8), (512, 8), (513, 8), (1024, 4), (1024, 8)])
+def test_realtime_megamoe_indexed_regions_are_disjoint(capacity, topk):
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    layout = MegaMoeLayout(16, 17, topk, 2048, 1024, capacity)
+    max_recv = capacity * layout.ranks * topk
+    base = 4 * 1024**2 + max_recv * (4 * layout.hidden + 8)
+    for rows in {128, min(capacity, 4096 // topk)}:
+        routes = ((rows * topk + 127) // 128) * 128
+        indices = 4 * (max_recv + routes * layout.ranks * layout.slots)
+        assert layout.workspace_bytes >= base + indices + 3 * 512
+        native = 10 * 1024**2 + rows * topk * (3 * layout.hidden + 516)
+        bitmap = (rows + 31) // 32 * 32 * layout.ranks * layout.slots
+        assert layout.window_offset >= native + bitmap + 512
+        assert layout.window_offset % 512 == 0
+
+
 def test_realtime_megamoe_window_and_descriptor_limits():
     from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
 

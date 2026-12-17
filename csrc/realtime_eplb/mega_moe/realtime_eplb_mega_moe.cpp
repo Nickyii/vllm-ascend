@@ -23,16 +23,20 @@ __aicore__ inline T LoadRealtimeTiling(GM_ADDR address)
 #include "mega_moe_arch22.h"
 #undef GET_TILING_DATA_WITH_STRUCT
 #include "realtime_mega_prologue.h"
-#endif
 
-extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
+template <bool Indexed>
+__aicore__ inline void RunRealtimeMegaMoe(
     GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
     GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
     GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-#if defined(__CCE_AICORE__)
+#ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
+    // The indexed path is only instantiated against the audited A3 ABI.
+    using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, int8_t, bfloat16_t, false, false, true, false,
+                                       false, int8_t, true, false, Indexed, Indexed>;
+#else
     using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, int8_t, bfloat16_t, false, false, true, false>;
+#endif
     vllm_ascend::mega::Prologue plan;
     if ASCEND_IS_AIV {
         auto info = LoadRealtimeTiling<MegaMoeTilingDataQuant>(tiling);
@@ -44,7 +48,7 @@ extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
         }
 #endif
 #ifdef VLLM_ASCEND_EPLB_PERMUTE_HOOK
-        if (prefill != nullptr && info.common.recvRoundsMax == 1) {
+        if (!Indexed && prefill != nullptr && info.common.recvRoundsMax == 1) {
             plan.xMask = mask;
             // Within the reserved first MiB, disjoint from route ids,
             // partial histograms, compact plan and native scratch.
@@ -75,14 +79,45 @@ extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
             shared + 2 * stride, shared + 3 * stride, nullptr, nullptr, nullptr, out, tokens,
             workspace + vllm_ascend::mega::kPhaseBytes, tiling);
     op.Process();
+}
+#endif
+
+extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
+    GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
+    GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__CCE_AICORE__)
+    RunRealtimeMegaMoe<false>(context, x, ids, weights, descriptors, mask, out, tokens, workspace,
+                             tiling, prefill, tags, minTokens, epoch, offset, slices);
+#endif
+}
+
+extern "C" __global__ __aicore__ void realtime_eplb_mega_moe_indexed(
+    GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
+    GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__CCE_AICORE__)
+    RunRealtimeMegaMoe<true>(context, x, ids, weights, descriptors, mask, out, tokens, workspace,
+                             tiling, prefill, tags, minTokens, epoch, offset, slices);
 #endif
 }
 
 extern "C" void launch_realtime_eplb_mega_moe(
     uint32_t blocks, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* weights,
     uint8_t* descriptors, uint8_t* mask, uint8_t* out, uint8_t* tokens, uint8_t* workspace, uint8_t* tiling,
-    uint8_t* prefill, uint8_t* tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
+    uint8_t* prefill, uint8_t* tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices,
+    uint32_t indexed)
 {
+    if (indexed) {
+        realtime_eplb_mega_moe_indexed<<<blocks, nullptr, stream>>>(context, x, ids, weights, descriptors,
+                                                                   mask, out, tokens, workspace, tiling,
+                                                                   prefill, tags, minTokens, epoch, offset, slices);
+        return;
+    }
     realtime_eplb_mega_moe<<<blocks, nullptr, stream>>>(context, x, ids, weights, descriptors,
                                                        mask, out, tokens, workspace, tiling,
                                                        prefill, tags, minTokens, epoch, offset, slices);

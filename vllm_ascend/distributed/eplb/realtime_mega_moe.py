@@ -9,6 +9,7 @@ import torch
 
 _MIB = 1 << 20
 _LIST_BYTES = 512
+_INDEXED_MAX_ROUTES = 4096
 
 
 @dataclass(frozen=True)
@@ -45,7 +46,10 @@ class MegaMoeLayout:
         def align(n):
             return (n + 511) // 512 * 512
 
-        routed = align(4 * _MIB + max_routes * (4 * max(self.hidden, self.width) + 8))
+        # Mask routing adds an inverse map and per-source expanded indices.
+        stride = (min(self.capacity * self.topk, _INDEXED_MAX_ROUTES) + 127) // 128 * 128
+        indexed = 3 * 512 + 4 * (max_routes + stride * self.ranks * self.slots)
+        routed = align(4 * _MIB + max_routes * (4 * max(self.hidden, self.width) + 8) + indexed)
         if not self.shared_count:
             return routed
         # A3 INT8 pair reuses the larger accumulator for GMM1 and GMM2.
@@ -59,7 +63,9 @@ class MegaMoeLayout:
         # The arch22 non-deduplicated INT8 layout grows from the head:
         # reserved area, quantized activations, per-token scales and BF16 output.
         payload = self.capacity * self.topk * (self.hidden * 3 + 512 + 4)
-        return (10 * _MIB + payload + 511) // 512 * 512
+        rows = min(self.capacity, _INDEXED_MAX_ROUTES // self.topk)
+        bitmap = (rows + 31) // 32 * 32 * self.ranks * self.slots
+        return (10 * _MIB + payload + 512 + bitmap + 511) // 512 * 512
 
     @property
     def view_sizes(self):

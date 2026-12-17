@@ -9,7 +9,7 @@
 
 extern "C" void launch_realtime_eplb_mega_moe(
     uint32_t, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint64_t, uint64_t, uint32_t);
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t);
 
 namespace {
 constexpr int64_t kMiB = 1024 * 1024;
@@ -18,6 +18,16 @@ constexpr int64_t kListBytes = 512;
 constexpr int64_t kMaxTokens = 1024;
 constexpr int64_t kMaxLogical = 256;
 constexpr int64_t kMaxTopK = 8;
+constexpr int64_t kIndexedMaxRoutes = 4096;
+constexpr int64_t kBlockedRows = 128;
+
+// Match arch22 MaskWorkspaceInfo. One buffer is shared across all layers.
+int64_t indexed_workspace(int64_t rows, int64_t topk, int64_t ranks, int64_t slots)
+{
+    int64_t stride = (std::min(rows * topk, kIndexedMaxRoutes) + 127) / 128 * 128;
+    int64_t recv = rows * ranks * std::min(slots, topk);
+    return 3 * 512 + 4 * (recv + stride * ranks * slots);
+}
 
 // The compiler and the host both use the same installed CANN A3 tiling type.
 // Prepare every legal row count once. A forward only selects the table row.
@@ -36,7 +46,8 @@ at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t rank
                 (shared_count > 0 && shared_width > 0 && shared_width <= 32768 && shared_width % 512 == 0));
     TORCH_CHECK(!clamp || (*clamp >= 0 && *clamp <= std::numeric_limits<float>::max()));
     const int64_t max_routes = capacity * ranks * std::min(slots, topk);
-    const int64_t routed_bytes = 3 * kMiB + max_routes * (4 * std::max(k, width) + 8);
+    const int64_t routed_bytes = 3 * kMiB + max_routes * (4 * std::max(k, width) + 8) +
+                                 indexed_workspace(capacity, topk, ranks, slots);
     auto table = at::zeros({capacity, kStepBytes}, at::kByte);
     for (int64_t m = 1; m <= capacity; ++m) {
         MegaMoeTilingDataQuant data{};
@@ -101,7 +112,12 @@ std::tuple<at::Tensor, at::Tensor> run(
     const int64_t capacity = tiling.size(0) * tags.numel() * std::min(slots, ids.size(1));
     TORCH_CHECK(shared_count >= 0 && shared_count <= MEGA_MOE_A3_MAX_SHARED_EXPERT_NUM);
     TORCH_CHECK(shared_width >= 0 && shared_width <= 32768 && (shared_count > 0) == (shared_width > 0));
-    const int64_t routed = 4 * kMiB + capacity * (4 * std::max(x.size(1), width) + 8);
+    const int64_t routed = 4 * kMiB + capacity * (4 * std::max(x.size(1), width) + 8) +
+                           indexed_workspace(tiling.size(0), ids.size(1), tags.numel(), slots);
+    const int64_t mask_rows = std::min(tiling.size(0), kIndexedMaxRoutes / ids.size(1));
+    const int64_t bitmap = ((mask_rows + 31) / 32 * 32) * tags.numel() * slots;
+    TORCH_CHECK(offset >= 10 * kMiB + tiling.size(0) * ids.size(1) * (3 * x.size(1) + 516) + 512 + bitmap,
+                "Insufficient space between indexed dispatch and realtime placement");
     int64_t required = (routed + 511) / 512 * 512;
     if (shared_count) {
         const int64_t rows = tiling.size(0), h = x.size(1), shared_rows = rows * shared_count;
@@ -138,12 +154,17 @@ std::tuple<at::Tensor, at::Tensor> run(
     auto tiling_ptr = addr(tiling) + (x.size(0) - 1) * kStepBytes;
     auto prefill_ptr = prefill ? addr(*prefill) : nullptr;
     auto tags_ptr = addr(tags);
+    // Dispatch from tensor metadata only. No readback of the actual plan.
+    const bool indexed = x.size(0) >= kBlockedRows && ids.numel() <= kIndexedMaxRoutes &&
+                         x.size(1) % 256 == 0 && !MegaMoeConfig::SupportsBatchedDispatch(
+                             MegaMoeConfig::Platform::A3, x.size(1), width, slots * tags.numel(),
+                             ids.size(1), tags.numel(), true);
     at_npu::native::OpCommand cmd;
     cmd.Name("realtime_eplb_mega_moe");
     cmd.SetCustomHandler([=]() -> int {
         launch_realtime_eplb_mega_moe(cores, stream, context_ptr, x_ptr, ids_ptr, weights_ptr, lists_ptr,
                                       mask_ptr, out_ptr, tokens_ptr, workspace_ptr, tiling_ptr, prefill_ptr,
-                                      tags_ptr, min_tokens, epoch, offset, slices);
+                                      tags_ptr, min_tokens, epoch, offset, slices, indexed);
         return 0;
     });
     cmd.Run();
