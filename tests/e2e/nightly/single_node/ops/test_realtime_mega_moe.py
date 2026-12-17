@@ -79,7 +79,7 @@ def prefill_rows(m, case, rank, world):
     return active
 
 
-def remap_resident_hosts(result, hosts, tags, layout):
+def remap_resident_hosts(result, tags, layout):
     n = int(result[0].item())
     experts, targets, quotas = [result[k].cpu().flatten().tolist()[:n] for k in (1, 3, 4)]
     old = targets.copy()
@@ -109,13 +109,63 @@ def remap_resident_hosts(result, hosts, tags, layout):
         after[src] -= rows
         after[dst] += rows
     assert max(after) <= peak
-    updated = hosts.clone()
-    for before, after in zip(old, targets, strict=True):
-        updated[hosts == (before + 1) * layout.slots - 1] = (after + 1) * layout.slots - 1
-    return updated
+    return owners, experts, targets, quotas, after
 
 
-def check_quota(m, layout, device, case, hot, valid, routed, logical, rank, previous):
+def packed_quota_reference(loads, layout, rank, result, tags, minimum):
+    """Apply the bounded cost correction and independently apportion whole rows per source."""
+    owners, experts, targets, quotas, after = remap_resident_hosts(result, tags, layout)
+    primary = loads.sum(0).tolist()
+    cold = [0] * layout.ranks
+    masters = layout.slots - 1
+    for src, e, dst, rows in zip(owners, experts, targets, quotas, strict=True):
+        primary[e] -= rows
+        cold[src] += int(tags[dst] != e)
+    limit = max(after) + max(after) // 16
+    for i, (s, e, d) in enumerate(zip(owners, experts, targets, strict=True)):
+        a = after[s] + (128 + 512 * cold[s] if cold[s] else 0) + primary[e] // 4
+        b = after[d] + quotas[i] * 3 // 8 - 384 + (448 * cold[s] if tags[d] != e else 0)
+        step = ((3 * abs(a - b) + 256) // 512) * (64 if a >= b else -64)
+        delta = min(limit - after[d], primary[e] - 1, max(step, after[s] - limit, minimum - quotas[i]))
+        primary[e] -= delta
+        quotas[i] += delta
+        after[s] -= delta
+        after[d] += delta
+        assert primary[e] > 0 and quotas[i] >= minimum and max(after) <= limit
+    assert sum(primary) + sum(quotas) == int(loads.sum())
+    expected = torch.zeros((loads.shape[1], layout.ranks * layout.slots), dtype=torch.int64)
+    for e, rows in enumerate(loads[rank].tolist()):
+        owner = e // masters
+        indexes = [j for j, v in enumerate(experts) if v == e]
+        ranks = [owner] + [targets[j] for j in indexes]
+        places = [e + owner] + [(targets[j] + 1) * layout.slots - 1 for j in indexes]
+        if not indexes:
+            expected[e, places[0]] = rows
+            continue
+        qs = [primary[e]] + [quotas[j] for j in indexes]
+        caps = [q - min(q, int(loads[r, e])) for r, q in zip(ranks, qs, strict=True)]
+        local = min(qs[ranks.index(rank)], rows) if rank in ranks else 0
+        left = rows - local
+        if local:
+            expected[e, places[ranks.index(rank)]] = local
+        if left > 0:
+            total = sum(caps)
+            used = 0
+            eligible = []
+            for j, c in enumerate(caps):
+                if not c or ranks[j] == rank:
+                    continue
+                v, rem = divmod(left * c, total)
+                expected[e, places[j]] += v
+                eligible.append((-rem, ranks[j], j))
+                used += v
+            for _, _, j in sorted(eligible)[: left - used]:
+                expected[e, places[j]] += 1
+        assert int(expected[e].sum()) == rows
+    return expected
+
+
+def check_quota(m, layout, device, case, hot, valid, routed, logical, rank, previous, minimum):
     loads = []
     masters = layout.slots - 1
     for peer in range(layout.ranks):
@@ -125,16 +175,17 @@ def check_quota(m, layout, device, case, hot, valid, routed, logical, rank, prev
     loads = torch.stack(loads).int().to(device)
     stride = layout.ranks if layout.ranks % 16 == 0 else 32
     plan = torch.empty(3 * stride + 1, dtype=torch.int32, device=device)
-    result = torch.ops._C_ascend.npu_realtime_eplb_solve_into_transfer_plan(loads, rank, 1.1, 1024, 1, plan)
+    result = torch.ops._C_ascend.npu_realtime_eplb_solve_into_transfer_plan(loads, rank, 1.1, minimum, 1, plan)
     n = result[5].cpu().flatten()
     hosts = result[6].cpu()
-    if layout.packed_int4:
-        hosts = remap_resident_hosts(result, hosts, previous.tolist(), layout)
     local = result[8].cpu()
     destinations = layout.ranks * layout.slots
     counts = torch.bincount(
         (logical[valid] * destinations + routed[valid]).flatten(), minlength=n.numel() * destinations
     ).view(n.numel(), destinations)
+    if layout.packed_int4:
+        expected = packed_quota_reference(loads.cpu(), layout, rank, result, previous.tolist(), minimum)
+        return int((expected != counts).sum())
     expected = torch.zeros_like(counts)
     selected = torch.arange(layout.ranks)[None, :] < n[:, None]
     expected.scatter_add_(1, hosts.long(), local.long() * selected)
@@ -282,6 +333,7 @@ def main():
     parser.add_argument("--profile-dir")
     parser.add_argument("--profile-case", choices=("hit", "light", "multi", "heavy"), default="multi")
     parser.add_argument("--repetitions", type=int, default=12, help="Paired schedule samples per load pattern")
+    parser.add_argument("--min-tokens", type=int, default=1024, help="Minimum rows assigned to a replica")
     parser.add_argument("--wide-prefill", action="store_true", help="Exercise W4A8 across the 1024-row boundary")
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
@@ -290,6 +342,8 @@ def main():
         parser.error("--wide-prefill requires --packed-int4")
     if args.packed_int4 and args.native_controls:
         parser.error("W4A8 requires the non-indexed, separate shared expert controls")
+    if args.min_tokens < 1:
+        parser.error("--min-tokens must be positive")
     if args.repetitions < 1:
         parser.error("--repetitions must be positive")
     rank = int(os.environ["LOCAL_RANK"])
@@ -332,7 +386,7 @@ def main():
             dispatch_quant_mode=2,
             dispatch_quant_out_dtype=258,
         )
-    impl = MegaMoeExecution(layout, 5, 1024, device)
+    impl = MegaMoeExecution(layout, 5, args.min_tokens, device)
     torch.ops.load_library(str(Path(runtime_module.__file__).resolve().parents[2] / "librealtime_eplb_ops.so"))
     views = make_views(layout, rank, device)
     if rank == 0:
@@ -466,7 +520,9 @@ def main():
             "after": tokens.cpu().tolist(),
         }
         if prefill:
-            checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank, previous)
+            checks["quota_errors"] = check_quota(
+                m, layout, device, case, hot, selected, routed, ids, rank, previous, impl.min_tokens
+            )
         if case in {"hit", "even", "light", "multi", "heavy"} or case.startswith("sweep_"):
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
             if compact_sym is not None:

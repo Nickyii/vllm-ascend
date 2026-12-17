@@ -148,14 +148,20 @@ transfer can overlap dispatch. The extra workspace scales with the configured
 capacity. Both the chunk size and the placement decisions are private to the
 realtime operator.
 
-The packed planner also checks which spare already holds each selected
-expert. After computing the per-source quotas, it can move an assignment
-to an unused resident slot or exchange two destinations. Each target must
-fit the original planned peak, and an existing hit is preserved. The
-logical expert and the quota from each source stay the same. Rounding
-those quotas to whole tokens can still change the realized peak slightly.
-The planner reads the layer's tags on device and needs no additional
-weight storage or host synchronization.
+The packed W4A8 planner first looks for resident copies of the selected
+experts. It can reuse an idle spare or exchange two destinations while
+preserving existing hits and the planned peak. Once destinations are final,
+it estimates the work at each end of a transfer in 64-token units (128
+packed GMM rows on A3). The estimate accounts for pending sends per owner,
+resident weights and late projection work. These costs are empirical.
+
+The planner adjusts the split between each primary and its selected replica
+within a limit of 1/16 above the planned peak after placement. It retains
+at least one row on the primary and respects the configured minimum per
+replica. It then assigns local rows first and apportions the rest by source.
+Integer rounding can change the realized peak slightly. All logical top-k
+choices are preserved. This uses the existing device scratch buffers and
+adds no host synchronization or extra weight storage.
 
 ```bash
 torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
@@ -167,8 +173,10 @@ weight matrices and their scales.
 
 The check compares valid outputs with native MegaMoE and validates the physical
 assignments against standalone Solve. For W4A8 the reference additionally
-applies the resident-slot rule and checks the planned peak, hit count and
-uniqueness of each target. The test checks the complete resident weights
+reconstructs placement, bounded quotas and per-source rounding on CPU.
+It checks target uniqueness, peak limits and hit count. Use
+`--min-tokens` to set the minimum replica quota for this test (default
+1024). The test checks the complete resident weights
 and scales against the owner. Cases cover uniform and skewed loads, cache hits,
 replacement, mixed prefill and decode, padding, activation clamping and shared
 experts. Use the same command with `--ablate` to compare early transfers with

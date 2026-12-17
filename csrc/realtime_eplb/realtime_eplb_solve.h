@@ -338,12 +338,13 @@ public:
         auto replicaAlloc = workQBuf_.Get<int32_t>();
         auto bestSlot = bestSlotBuf_.Get<int32_t>();
         auto replicaPid = workSBuf_.Get<int32_t>();
-        DecomposeLocal<Fused>(nInst, pid0, quota0, alloc0, bestE, bestT, bestQ, replicaAlloc, bestN);
         if constexpr (Fused) {
             if (resident != nullptr && bestN > 0) {
                 ReuseResidentTargets(resident, bestN);
+                BalancePackedRows(bestN);
             }
         }
+        DecomposeLocal<Fused>(nInst, pid0, quota0, alloc0, bestE, bestT, bestQ, replicaAlloc, bestN);
         for (int32_t i = 0; i < bestN; ++i) {
             replicaPid.SetValue(i, bestT.GetValue(i) * static_cast<int32_t>(physicalPerRank_) +
                                        static_cast<int32_t>(masters_) + bestSlot.GetValue(i));
@@ -416,10 +417,9 @@ public:
     }
 
 private:
-    // Keep the solver's per-source split intact. The destination rank may
-    // change, provided both affected ranks still fit the original planned
-    // peak. All EP ranks own the same per-layer tags and visit slots in rank
-    // order. Never displace an existing hit or assign two experts to a slot.
+    // Remap before assigning individual sources. Every EP rank uses the
+    // same per-layer tags. Preserve current hits, uniqueness and the original
+    // peak during swaps. The working load table feeds the quota adjustment.
     __aicore__ inline void ReuseResidentTargets(GM_ADDR resident, int32_t count)
     {
         auto tags = afterBuf_.Get<int32_t>();
@@ -469,11 +469,75 @@ private:
                     }
                     targets.SetValue(other, dest);
                 }
+                // Donors start above peak and cannot be selected as receivers.
+                post.SetValue(dest, loads.GetValue(dest) + (other < 0 ? 0 : quotas.GetValue(other)));
+                post.SetValue(r, loads.GetValue(r) + quotas.GetValue(i));
                 occupant.SetValue(dest, other);
                 occupant.SetValue(r, i);
                 targets.SetValue(i, r);
                 break;
             }
+        }
+    }
+
+    // A3 W4A8 expands a token into two rows of a 128-row GMM tile.
+    // Express transfer and tail costs in equivalent tile work. The weights
+    // are coarse estimates from device traces, independent of EP size and K.
+    // They affect only how many rows use a replica already chosen by Solve.
+    __aicore__ inline void BalancePackedRows(int32_t count)
+    {
+        constexpr int32_t tileRows = 128 / 2;
+        constexpr int32_t setupTiles = 2;
+        constexpr int32_t sendTiles = 8;
+        constexpr int32_t receiveTiles = 7;
+        constexpr int32_t overlapTiles = 6;
+        const auto tags = afterBuf_.Get<int32_t>();
+        const auto owners = bestSBuf_.Get<int32_t>();
+        const auto targets = bestTBuf_.Get<int32_t>();
+        const auto experts = bestEBuf_.Get<int32_t>();
+        auto quotas = bestQBuf_.Get<int32_t>();
+        auto primary = exportedBuf_.Get<int32_t>();
+        auto post = excessBuf_.Get<int32_t>();
+        auto cold = slotBuf_.Get<int32_t>();
+        int32_t peak = 0;
+        for (uint32_t r = 0; r < numRanks_; ++r) {
+            const int32_t rows = post.GetValue(r);
+            peak = rows > peak ? rows : peak;
+            cold.SetValue(r, 0);
+        }
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t owner = owners.GetValue(i);
+            if (tags.GetValue(targets.GetValue(i)) != experts.GetValue(i)) {
+                cold.SetValue(owner, cold.GetValue(owner) + 1);
+            }
+        }
+        // Limit the increase in the planned peak to 1/16. Keep at least
+        // one primary row and the configured minimum per selected replica.
+        const int32_t limit = peak + peak / 16;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t src = owners.GetValue(i);
+            const int32_t dst = targets.GetValue(i);
+            const int32_t e = experts.GetValue(i);
+            const int32_t q = quotas.GetValue(i);
+            const int32_t own = primary.GetValue(e);
+            const int32_t sends = cold.GetValue(src);
+            const int32_t srcRows = post.GetValue(src);
+            const int32_t dstRows = post.GetValue(dst);
+            const int32_t write = sends == 0 ? 0 : setupTiles + sendTiles * sends;
+            const int32_t read = tags.GetValue(dst) == e ? 0 : receiveTiles * sends;
+            const int32_t srcWork = srcRows + own / 4 + tileRows * write;
+            const int32_t dstWork = dstRows + q * 3 / 8 + tileRows * (read - overlapTiles);
+            // Each row changes both sides. Dampen the correction for shared
+            // senders and round to a whole tile before applying the bounds.
+            const int32_t gap = 3 * (srcWork - dstWork);
+            const int32_t step = (gap >= 0 ? gap + 4 * tileRows : gap - 4 * tileRows) / (8 * tileRows) * tileRows;
+            const int32_t lower = srcRows - limit > minTokens_ - q ? srcRows - limit : minTokens_ - q;
+            const int32_t upper = limit - dstRows < own - 1 ? limit - dstRows : own - 1;
+            const int32_t delta = step < lower ? lower : (step > upper ? upper : step);
+            primary.SetValue(e, own - delta);
+            quotas.SetValue(i, q + delta);
+            post.SetValue(src, srcRows - delta);
+            post.SetValue(dst, dstRows + delta);
         }
     }
 
