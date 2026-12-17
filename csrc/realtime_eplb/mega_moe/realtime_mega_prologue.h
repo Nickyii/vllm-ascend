@@ -84,8 +84,11 @@ struct Prologue {
         prefill = active;
         descriptors = lists;
         resident = tags;
-        begin = rows * lane / lanes;
-        end = rows * (lane + 1) / lanes;
+        // During balanced execution lane zero owns the sequential solver.
+        // Keep the other shards live in their own UB across planning.
+        const uint32_t first = active == nullptr ? 0 : 1;
+        begin = lane < first ? 0 : rows * (lane - first) / (lanes - first);
+        end = lane < first ? 0 : rows * (lane + 1 - first) / (lanes - first);
         mapped = scratch;
         partial = scratch + (1 << 16);
         count = reinterpret_cast<__gm__ int32_t*>(scratch + (1 << 18));
@@ -123,6 +126,18 @@ struct Prologue {
         return Window(peer) + 2 * kControlStride * kCacheLine;
     }
 
+    // Pair disjoint halves, retaining the middle row at odd lengths.
+    // All rows are aligned because the number of experts is EP-aligned.
+    __aicore__ inline void SumRows(const LocalTensor<int32_t>& parts, uint32_t length)
+    {
+        while (length > 1) {
+            const uint32_t next = (length + 1) / 2;
+            Add(parts, parts, parts[next * experts], (length - next) * experts);
+            PipeBarrier<PIPE_V>();
+            length = next;
+        }
+    }
+
     __aicore__ inline void Histogram()
     {
         auto routes = Local<int32_t>(0, 1024);
@@ -156,10 +171,7 @@ struct Prologue {
             auto parts = Local<int32_t>(16384, lanes * experts);
             DataCopy(parts, Global<int32_t>(partial), lanes * experts);
             Fence<HardEvent::MTE2_V>();
-            for (uint32_t j = 1; j < lanes; ++j) {
-                Add(parts, parts, parts[j * experts], experts);
-                PipeBarrier<PIPE_V>();
-            }
+            SumRows(parts, lanes);
             Fence<HardEvent::V_MTE3>();
             DataCopy(Global<int32_t>(Loads(lane))[rank * experts], parts, experts);
         }
@@ -168,73 +180,105 @@ struct Prologue {
 
     __aicore__ inline void Solve()
     {
-        if (lane == 0) {
-            TPipe pipe;
-            RealtimeEplbSolve solver(&pipe);
-            solver.Init(Loads(rank), count, expert, src, dst, dst + kControlStride, instances, physical,
-                        physical + experts * ranks, allocation, dst + 2 * kControlStride, dst + 3 * kControlStride,
-                        dst + 4 * kControlStride, ranks, experts, rank, 1100, minTokens, 1);
-            solver.Process<true>();
-            PipeBarrier<PIPE_ALL>();
-            gm_dcci(count);
-            pipe.Destroy();
-        }
-        SyncAll<true>();
+        TPipe pipe;
+        RealtimeEplbSolve solver(&pipe);
+        solver.Init(Loads(rank), count, expert, src, dst, dst + kControlStride, instances, physical,
+                    physical + experts * ranks, allocation, dst + 2 * kControlStride, dst + 3 * kControlStride,
+                    dst + 4 * kControlStride, ranks, experts, rank, 1100, minTokens, 1);
+        solver.Process<true>();
+        PipeBarrier<PIPE_ALL>();
+        gm_dcci(count);
+        pipe.Destroy();
     }
 
-    __aicore__ inline void Reroute(bool balance)
+    // The primary location never depends on Solve. Only the experts that
+    // could lend at least one full quota can need a correction afterwards.
+    __aicore__ inline uint32_t PrepareRoutes()
+    {
+        if (end == begin) {
+            return 0;
+        }
+        auto routes = Local<int32_t>(0, 1024);
+        auto masks = Local<uint8_t>(4096, 1024);
+        auto pending = Local<int32_t>(8192, 1024);
+        auto prefix = Local<int32_t>(16384, lanes * experts);
+        auto totals = Local<int32_t>(102400, ranks * experts);
+        DataCopy(prefix, Global<int32_t>(partial), lane * experts);
+        DataCopy(totals, Global<int32_t>(Loads(rank)), ranks * experts);
+        Fence<HardEvent::MTE2_V>();
+        SumRows(prefix, lane);
+        SumRows(totals, ranks);
+        Fence<HardEvent::V_S>();
+        uint32_t size = 0;
+        for (uint32_t i = 0; i < end - begin; ++i) {
+            const bool active = masks.GetValue(i) != 0;
+            for (uint32_t k = 0; k < topK; ++k) {
+                const uint32_t pos = i * topK + k;
+                const uint32_t e = routes.GetValue(pos);
+                if (e >= experts) {
+                    continue;
+                }
+                routes.SetValue(pos, e + e / masters);
+                if (active && totals.GetValue(e) > static_cast<int32_t>(minTokens)) {
+                    pending.SetValue(size++, (e << kFusedIdBits) | pos);
+                }
+            }
+        }
+        return size;
+    }
+
+    __aicore__ inline void FinishRoutes(uint32_t size)
     {
         if (end == begin) {
             return;
         }
         auto routes = Local<int32_t>(0, 1024);
-        auto masks = Local<uint8_t>(4096, 1024);
-        auto occurrence = Local<int32_t>(8192, experts);
-        auto parts = Local<int32_t>(16384, lanes * experts);
-        // At most one header per logical expert plus a master and
-        // destination per transfer. Only multi-instance headers are used.
-        const uint32_t words = experts + 2 * ranks;
-        auto n = Local<int32_t>(98304, words);
-        auto size = (end - begin) * topK;
-        EplbCopyGm2Ub(routes, Global<int32_t>(ids)[begin * topK], size);
-        if (balance) {
-            EplbCopyU8Gm2Ub(masks, Global<uint8_t>(prefill)[begin], end - begin);
-            if (lane > 0) {
-                DataCopy(parts, Global<int32_t>(partial), lane * experts);
-            }
-            DataCopy(n, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), words);
-            Duplicate(occurrence, 0, experts);
-            Fence<HardEvent::MTE2_V>();
-            for (uint32_t i = 0; i < lane; ++i) {
-                Add(occurrence, occurrence, parts[i * experts], experts);
-                PipeBarrier<PIPE_V>();
-            }
-            Fence<HardEvent::V_S>();
-        }
-        Fence<HardEvent::MTE2_S>();
-        for (uint32_t i = 0; i < size; ++i) {
-            uint32_t e = routes.GetValue(i);
-            if (e >= experts) {
-                continue;
-            }
-            int32_t pid = e + e / masters;
-            if (balance && masks.GetValue(i / topK) && n.GetValue(e) > 1) {
-                int32_t pos = occurrence.GetValue(e);
-                occurrence.SetValue(e, pos + 1);
-                const uint32_t start = n.GetValue(e);
+        if (size != 0) {
+            auto pending = Local<int32_t>(8192, 1024);
+            auto prefix = Local<int32_t>(16384, lanes * experts);
+            const uint32_t words = experts + 2 * ranks;
+            auto table = Local<int32_t>(98304, words);
+            DataCopy(table, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), words);
+            Fence<HardEvent::MTE2_S>();
+            for (uint32_t i = 0; i < size; ++i) {
+                const int32_t record = pending.GetValue(i);
+                const uint32_t e = record >> kFusedIdBits;
+                const uint32_t start = table.GetValue(e);
+                if (start <= 1) {
+                    continue;
+                }
+                const int32_t pos = prefix.GetValue(e);
+                prefix.SetValue(e, pos + 1);
                 for (uint32_t j = start; j < words; ++j) {
-                    const int32_t entry = n.GetValue(j);
+                    const int32_t entry = table.GetValue(j);
                     if (pos < (entry >> kFusedIdBits)) {
-                        pid = entry & kFusedIdMask;
+                        routes.SetValue(record & kFusedIdMask, entry & kFusedIdMask);
                         break;
                     }
                 }
             }
-            routes.SetValue(i, pid);
         }
         Fence<HardEvent::S_MTE3>();
-        EplbCopyUb2Gm(Global<int32_t>(mapped)[begin * topK], routes, size);
+        EplbCopyUb2Gm(Global<int32_t>(mapped)[begin * topK], routes, (end - begin) * topK);
         PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void MapPrimary()
+    {
+        if (end == begin) {
+            return;
+        }
+        auto routes = Local<int32_t>(0, 1024);
+        const uint32_t size = (end - begin) * topK;
+        EplbCopyGm2Ub(routes, Global<int32_t>(ids)[begin * topK], size);
+        Fence<HardEvent::MTE2_S>();
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint32_t e = routes.GetValue(i);
+            if (e < experts) {
+                routes.SetValue(i, e + e / masters);
+            }
+        }
+        FinishRoutes(0);
     }
 
     __aicore__ inline void CopyRow(GM_ADDR from, GM_ADDR to, uint32_t bytes, uint32_t worker, uint32_t group)
@@ -409,21 +453,27 @@ struct Prologue {
     __aicore__ inline void Run()
     {
         if (prefill == nullptr) {
-            Reroute(false);
+            MapPrimary();
             SyncAll<true>();
             return;
         }
         Histogram();
-        Solve();
+        uint32_t pending = 0;
+        if (lane == 0) {
+            Solve();
+        } else {
+            pending = PrepareRoutes();
+        }
+        SyncAll<true>();
         auto plan = Local<int32_t>(86016, kControlStride * 4);
         DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
         Fence<HardEvent::MTE2_S>();
-        if (plan.GetValue(0) == 0) {
-            Reroute(false);
+        const bool moved = plan.GetValue(0) > 0;
+        FinishRoutes(moved ? pending : 0);
+        if (!moved) {
             SyncAll<true>();
             return;
         }
-        Reroute(true);
         Move();
     }
 };
