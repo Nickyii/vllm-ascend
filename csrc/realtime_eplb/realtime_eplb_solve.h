@@ -25,6 +25,13 @@ constexpr uint32_t kMaxXfer = 64;
 constexpr uint32_t kColTile = 256;
 // A3 DataCopyPad blockCount: stay well under the ~32-row cap seen on 3510.
 constexpr uint32_t kRankBatch = 16;
+
+// The fused A3 backend uses at most 256 logical experts, 16 ranks and
+// 8192 routes per source. A logical expert maps to one offset, followed
+// by (exclusive local end, physical id) pairs packed into 32-bit words.
+constexpr uint32_t kFusedIdBits = 16;
+constexpr int32_t kFusedIdMask = (1 << kFusedIdBits) - 1;
+static_assert(kColTile + 2 * kMaxRanks <= kMaxExperts);
 // First sparse-allocation specialization: the complete production input tile
 // remains in colTileBuf_ until DecomposeLocal. Other shapes retain the old path.
 constexpr uint32_t kSparseAllocationRanks = 16;
@@ -184,11 +191,20 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         int32_t maxLoad = 0;
+        int32_t fixedPeak = 0;
         for (uint32_t r = 0; r < numRanks_; ++r) {
             int32_t sum = 0;
             const uint32_t first = r * masters_;
+            bool canMove = false;
             for (uint32_t m = 0; m < masters_; ++m) {
-                sum += globalLoads.GetValue(first + m);
+                const int32_t load = globalLoads.GetValue(first + m);
+                sum += load;
+                canMove |= load > minTokens_;
+            }
+            if constexpr (Fused) {
+                if (!canMove && sum > fixedPeak) {
+                    fixedPeak = sum;
+                }
             }
             rankLoads.SetValue(r, sum);
             if (sum > maxLoad) {
@@ -206,6 +222,15 @@ public:
             total += rankLoads.GetValue(r);
         }
         int32_t lower = CeilUltraEpLower(total, static_cast<int32_t>(numRanks_), static_cast<int32_t>(balanceMilli_));
+        if constexpr (Fused) {
+            // A primary must retain a route. If a peak owner cannot export
+            // anything, all probes below the peak fail and the peak itself
+            // yields an empty plan. The caller only reads the count then.
+            if (maxLoad <= lower || fixedPeak == maxLoad) {
+                nTransfersGm_.SetValue(0, 0);
+                return;
+            }
+        }
         int32_t upper = maxLoad;
         if (upper < lower) {
             upper = lower;
@@ -227,7 +252,7 @@ public:
         if (redundant_ == 1 && minTokens_ >= 1) {
             PrepareTargetOrder(rankLoads);
         }
-        PreSortExperts(globalLoads, lower);
+        PreSortExperts<Fused>(globalLoads, lower);
         auto exported = exportedBuf_.Get<int32_t>();
         auto occ = occBuf_.Get<int32_t>();
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
@@ -249,7 +274,7 @@ public:
         // Try the UltraEP floor first (8x32 hits 913 in one probe). If it fails,
         // binary-search — do not climb 1% steps first; that wasted ~8 probes on
         // the hot-rank16 pipeline where the floor is far from feasible.
-        if (TryThreshold(lower, nXfer)) {
+        if (TryThreshold<Fused>(lower, nXfer)) {
             bestThr = lower;
             bestN = nXfer;
             CopyXferToBest(nXfer);
@@ -259,7 +284,7 @@ public:
             while (lo <= hi) {
                 const int32_t probe = (lo + hi) / 2;
                 nXfer = 0;
-                if (TryThreshold(probe, nXfer)) {
+                if (TryThreshold<Fused>(probe, nXfer)) {
                     bestThr = probe;
                     bestN = nXfer;
                     CopyXferToBest(nXfer);
@@ -270,6 +295,12 @@ public:
             }
         }
 
+        if constexpr (Fused) {
+            if (bestN == 0) {
+                nTransfersGm_.SetValue(0, 0);
+                return;
+            }
+        }
         auto nInst = nInstBuf_.Get<int32_t>();
         auto pid0 = rowBuf_.Get<int32_t>();
         auto quota0 = exportedBuf_.Get<int32_t>();
@@ -278,8 +309,15 @@ public:
         AscendC::Duplicate(alloc0, 0, kMaxExperts);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        for (uint32_t e = 0; e < numExperts_; ++e) {
-            pid0.SetValue(e, static_cast<int32_t>((e / masters_) * physicalPerRank_ + (e % masters_)));
+        if constexpr (Fused) {
+            for (int32_t i = 0; i < bestN; ++i) {
+                const int32_t e = bestE.GetValue(i);
+                pid0.SetValue(e, e + bestS.GetValue(i));
+            }
+        } else {
+            for (uint32_t e = 0; e < numExperts_; ++e) {
+                pid0.SetValue(e, static_cast<int32_t>((e / masters_) * physicalPerRank_ + (e % masters_)));
+            }
         }
         // quota0[e] = globalLoads[e]: vector copy instead of E scalar reads
         // (alloc0 already holds zeros from its Duplicate above). S_V barrier:
@@ -320,11 +358,26 @@ public:
             }
         }
 
-        FlushPacked(physicalIdsGm_, pid0, replicaPid, bestE, bestN);
-        if constexpr (!Fused) {
+        uint32_t routeWords = numExperts_;
+        if constexpr (Fused) {
+            // R=1 probes visit each expert once. All of its destinations
+            // are contiguous. Keep single-instance experts implicit.
+            int32_t end = 0;
+            for (int32_t i = 0; i < bestN; ++i) {
+                const int32_t e = bestE.GetValue(i);
+                if (i == 0 || e != bestE.GetValue(i - 1)) {
+                    nInst.SetValue(e, static_cast<int32_t>(routeWords));
+                    end = alloc0.GetValue(e);
+                    nInst.SetValue(routeWords++, (end << kFusedIdBits) | pid0.GetValue(e));
+                }
+                end += replicaAlloc.GetValue(i);
+                nInst.SetValue(routeWords++, (end << kFusedIdBits) | replicaPid.GetValue(i));
+            }
+        } else {
+            FlushPacked(physicalIdsGm_, pid0, replicaPid, bestE, bestN);
             FlushPacked(quotasGm_, quota0, bestQ, bestE, bestN);
+            FlushPacked(localAllocGm_, alloc0, replicaAlloc, bestE, bestN);
         }
-        FlushPacked(localAllocGm_, alloc0, replicaAlloc, bestE, bestN);
 
         nTransfersGm_.SetValue(0, bestN);
         if constexpr (!Fused) {
@@ -332,11 +385,11 @@ public:
         }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-        EplbCopyUb2Gm(nInstGm_, nInst, numExperts_);
+        EplbCopyUb2Gm(nInstGm_, nInst, routeWords);
         if constexpr (!Fused) {
             EplbCopyUb2Gm(rankAfterGm_, after, numRanks_);
         }
-        const uint32_t xferLen = redundant_ * numRanks_;
+        const uint32_t xferLen = Fused ? static_cast<uint32_t>(bestN) : redundant_ * numRanks_;
         for (uint32_t i = 0; i < xferLen; ++i) {
             if (static_cast<int32_t>(i) >= bestN) {
                 bestE.SetValue(i, 0);
@@ -378,6 +431,7 @@ private:
         }
     }
 
+    template <bool Fused>
     __aicore__ inline void PreSortExperts(const AscendC::LocalTensor<int32_t>& globalLoads, int32_t lower)
     {
         auto sorted = sortedBuf_.Get<int32_t>();
@@ -388,12 +442,23 @@ private:
             if (rankLoads.GetValue(r) <= lower) {
                 continue;
             }
+            uint32_t eligible = 0;
             for (uint32_t m = 0; m < masters_; ++m) {
-                order.SetValue(m, static_cast<int32_t>(first + m));
+                if constexpr (Fused) {
+                    if (globalLoads.GetValue(first + m) <= minTokens_) {
+                        continue;
+                    }
+                }
+                order.SetValue(eligible++, static_cast<int32_t>(first + m));
             }
-            SortExpertsByLoad(order, globalLoads, masters_);
-            for (uint32_t m = 0; m < masters_; ++m) {
+            SortExpertsByLoad(order, globalLoads, eligible);
+            for (uint32_t m = 0; m < eligible; ++m) {
                 sorted.SetValue(first + m, order.GetValue(m));
+            }
+            if constexpr (Fused) {
+                if (eligible < masters_) {
+                    sorted.SetValue(first + eligible, -1);
+                }
             }
         }
     }
@@ -486,10 +551,11 @@ private:
         }
     }
 
+    template <bool Fused>
     __aicore__ inline bool TryThreshold(int32_t threshold, int32_t& nXfer)
     {
         if (redundant_ == 1 && minTokens_ >= 1) {
-            return TryThresholdR1(threshold, nXfer);
+            return TryThresholdR1<Fused>(threshold, nXfer);
         }
         auto globalLoads = globalBuf_.Get<int32_t>();
         auto rankLoads = rankBuf_.Get<int32_t>();
@@ -610,6 +676,7 @@ private:
         return true;
     }
 
+    template <bool Fused>
     __aicore__ inline bool TryThresholdR1(int32_t threshold, int32_t& nXfer)
     {
         auto globalLoads = globalBuf_.Get<int32_t>();
@@ -634,6 +701,11 @@ private:
             const uint32_t first = static_cast<uint32_t>(source) * masters_;
             for (uint32_t ei = 0; ei < masters_; ++ei) {
                 const int32_t expert = sorted.GetValue(first + ei);
+                if constexpr (Fused) {
+                    if (expert < 0) {
+                        break;
+                    }
+                }
                 // Every expert belongs to one source and is visited once.
                 int32_t available = globalLoads.GetValue(expert) - 1;
                 while (excess > 0) {

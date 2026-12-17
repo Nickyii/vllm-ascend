@@ -191,9 +191,10 @@ struct Prologue {
         auto masks = Local<uint8_t>(4096, 1024);
         auto occurrence = Local<int32_t>(8192, experts);
         auto parts = Local<int32_t>(16384, lanes * experts);
-        auto n = Local<int32_t>(98304, experts);
-        auto dest = Local<int32_t>(102400, experts * ranks);
-        auto quota = Local<int32_t>(122880, experts * ranks);
+        // At most one header per logical expert plus a master and
+        // destination per transfer. Only multi-instance headers are used.
+        const uint32_t words = experts + 2 * ranks;
+        auto n = Local<int32_t>(98304, words);
         auto size = (end - begin) * topK;
         EplbCopyGm2Ub(routes, Global<int32_t>(ids)[begin * topK], size);
         if (balance) {
@@ -201,9 +202,7 @@ struct Prologue {
             if (lane > 0) {
                 DataCopy(parts, Global<int32_t>(partial), lane * experts);
             }
-            DataCopy(n, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), experts);
-            DataCopy(dest, Global<int32_t>(reinterpret_cast<GM_ADDR>(physical)), ranks * experts);
-            DataCopy(quota, Global<int32_t>(reinterpret_cast<GM_ADDR>(allocation)), ranks * experts);
+            DataCopy(n, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), words);
             Duplicate(occurrence, 0, experts);
             Fence<HardEvent::MTE2_V>();
             for (uint32_t i = 0; i < lane; ++i) {
@@ -222,14 +221,13 @@ struct Prologue {
             if (balance && masks.GetValue(i / topK) && n.GetValue(e) > 1) {
                 int32_t pos = occurrence.GetValue(e);
                 occurrence.SetValue(e, pos + 1);
-                for (int32_t j = 0; j < n.GetValue(e); ++j) {
-                    uint32_t slot = e * ranks + j;
-                    int32_t take = quota.GetValue(slot);
-                    if (pos < take) {
-                        pid = dest.GetValue(slot);
+                const uint32_t start = n.GetValue(e);
+                for (uint32_t j = start; j < words; ++j) {
+                    const int32_t entry = n.GetValue(j);
+                    if (pos < (entry >> kFusedIdBits)) {
+                        pid = entry & kFusedIdMask;
                         break;
                     }
-                    pos -= take;
                 }
             }
             routes.SetValue(i, pid);
@@ -282,10 +280,9 @@ struct Prologue {
 
     __aicore__ inline void Move()
     {
-        auto plan = Local<int32_t>(65536, kControlStride * 4);
+        auto plan = Local<int32_t>(86016, kControlStride * 4);
         auto tags = Local<int32_t>(69632, ranks);
         auto send = Local<int32_t>(70016, ranks);
-        DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
         DataCopy(tags, Global<int32_t>(resident), ranks);
         Fence<HardEvent::MTE2_S>();
         int32_t transfers = plan.GetValue(0);
@@ -418,6 +415,14 @@ struct Prologue {
         }
         Histogram();
         Solve();
+        auto plan = Local<int32_t>(86016, kControlStride * 4);
+        DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
+        Fence<HardEvent::MTE2_S>();
+        if (plan.GetValue(0) == 0) {
+            Reroute(false);
+            SyncAll<true>();
+            return;
+        }
         Reroute(true);
         Move();
     }
