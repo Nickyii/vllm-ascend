@@ -55,8 +55,13 @@ The build checks the installed template digests and generates private headers
 in the build directory. It leaves the system CANN installation unchanged.
 Other compatible template revisions, batched or multi-round dispatch, fewer
 than five primary experts per rank, and layouts with fewer than twice as many
-vector cores as ranks use the early-transfer schedule. The serialized schedule
-also provides the control for the device test.
+vector cores as ranks use the early-transfer schedule. A sender needs at least
+eight available vector cores per cold destination to overlap its transfers.
+Every rank counts the same outstanding sends from the placement plan and
+resident tags. If any sender falls short, the entire group transfers before
+dispatch for this invocation. Resident hits consume no transfer budget.
+This avoids holding up a dispatch barrier behind one heavily loaded sender.
+The early schedule also provides the control for the device test.
 
 Build vLLM Ascend against an A3 CANN installation that includes the arch22
 MegaMoE and Catlass headers. The build creates `realtime_eplb_mega_ops` alongside

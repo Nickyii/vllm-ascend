@@ -12,6 +12,9 @@ constexpr uint32_t kCopyTile = 32 * 1024;
 constexpr uint32_t kPhaseBytes = 1 << 20;
 constexpr uint32_t kCacheLine = 64;
 constexpr uint32_t kControlStride = 32;  // int32 words per transfer column
+// Too few vector cores per remote target can stall an entire dispatch group.
+// Keep at least eight writers per active peer on the overlap path.
+constexpr uint32_t kMinPeerWriters = 8;
 
 template <typename T>
 __aicore__ inline GlobalTensor<T> Global(GM_ADDR p)
@@ -287,12 +290,19 @@ struct Prologue {
         Fence<HardEvent::MTE2_S>();
         int32_t transfers = plan.GetValue(0);
         bool changed = false;
+        // Solve and the pre-update tags agree across the group. Make the
+        // same decision on every rank before any rank can wait for a peer.
+        // Count cold sends only. This array is private to each AIV.
+        uint32_t coldPerOwner[kControlStride] = {};
         for (int32_t i = 0; i < transfers; ++i) {
             int32_t e = plan.GetValue(kControlStride + i);
             uint32_t owner = plan.GetValue(2 * kControlStride + i);
             uint32_t target = plan.GetValue(3 * kControlStride + i);
             if (tags.GetValue(target) != e) {
                 changed = true;
+                if (slices && ++coldPerOwner[owner] * kMinPeerWriters > lanes - ranks) {
+                    slices = 0;
+                }
                 if (owner == rank) {
                     send.SetValue(fanout++, i);
                 }
