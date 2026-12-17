@@ -157,6 +157,15 @@ ping-pong buffer. Longer rows use the original tiled loop. CMake checks the
 toolkit headers before generating these private specializations in the build
 directory. Installed CANN headers and the native operator stay unchanged.
 
+On the non-batched A3 W4A8 prefill path, large down projections can
+publish partial results to Combine. Each Cube core signals when its
+Fixpipe writes for a tile range are complete. The two vector consumers
+can return that range while the Cube works on the next one. Both sides
+derive the boundaries from the same tile order. Splitting starts at
+eight waves of tiles. Each expert uses at most four notifications, or
+two when the expert count requires a smaller budget. Batched decode
+keeps its original expert numbering even when empty experts are skipped.
+
 On A3, the W4A8 projection packs two rows per token. Each 128-row tile
 therefore covers 64 tokens. The planner counts unused rows in the final
 tile of each primary as it accumulates load. It updates the estimate

@@ -304,6 +304,88 @@ if(NOT dispatch MATCHES "coreLoops \\+= RunGmm1Expert" OR NOT dispatch MATCHES "
    OR NOT dispatch MATCHES "syncIdx \\+ 2 == nSyncSwiglu")
     message(FATAL_ERROR "Cannot install packed spare activation boundaries")
 endif()
+# W4A8 GMM2 and Combine share an identical per-core tile order. Let
+# each AIC publish a bounded number of Fixpipe completions per large
+# expert. Its two consumers wait only for their current tile range.
+string(REPLACE "    bool splitSpare_{false};" [=[    bool splitSpare_{false};
+    uint32_t combineFences_{0};
+
+    CATLASS_DEVICE uint32_t CombineSpan(Params const& p, uint32_t loops, uint32_t cubes)
+    {
+        // Flag 9 and above belong to activation and shared experts.
+        // Empty groups retain their native single completion.
+        constexpr uint32_t available = SYNCFLAGC2V * CROSS_CORE_FLAG_MAX_SET_COUNT;
+        uint32_t parts = 1;
+        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch &&
+                      !DedupOn_ && !MASK_ROUTING) {
+            if (p.balanceActivation && loops >= 8 * cubes) {
+                if (p.expertPerRank * 4 <= available) {
+                    parts = 4;
+                } else if (p.expertPerRank * 2 <= available) {
+                    parts = 2;
+                }
+            }
+        }
+        combineFences_ += parts;
+        return (loops + parts - 1) / parts;
+    }]=] dispatch "${dispatch}")
+string(REPLACE "        RunGmm2Experts(params, chunkIdx, blockScheduler, blockMmad, n2, k2, lastDequantExpertNum);"
+    [=[        combineFences_ = 0;
+        RunGmm2Experts(params, chunkIdx, blockScheduler, blockMmad, n2, k2, lastDequantExpertNum);]=] dispatch "${dispatch}")
+string(REPLACE [=[        for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            if (loopIdx + coreNum >= coreLoops) {
+                syncLoopIdx = groupIdx;
+            }]=]
+    [=[        // Batched decode skips empty experts. Keep its original absolute
+        // expert index so the consumers can still drain every flag.
+        uint32_t nextFence = BatchedDispatch ? groupIdx : combineFences_;
+        const uint32_t span = CombineSpan(params, coreLoops, coreNum);
+        uint32_t end = span;
+        for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            if (loopIdx + coreNum >= end || loopIdx + coreNum >= coreLoops) {
+                syncLoopIdx = nextFence++;
+                end += span;
+            }]=] dispatch "${dispatch}")
+string(REPLACE [=[            if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+                blockMmad.Finalize(params.expertPerRank - 1, 0);]=]
+    [=[            if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+                blockMmad.Finalize((BatchedDispatch ? params.expertPerRank : combineFences_) - 1, 0);]=] dispatch "${dispatch}")
+string(REPLACE [=[        int32_t syncLoopIdx = 0;
+        uint32_t startCoreIdx = 0;
+        uint32_t aicCoreNum = coreNum / AIV_PER_AIC;]=]
+    [=[        combineFences_ = 0;
+        int32_t syncLoopIdx = 0;
+        uint32_t startCoreIdx = 0;
+        uint32_t aicCoreNum = coreNum / AIV_PER_AIC;]=] dispatch "${dispatch}")
+string(REPLACE [=[            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicCoreNum) {
+                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+
+                WriteCombineTile]=]
+    [=[            uint32_t waitUntil = combineFences_;
+            const uint32_t span = CombineSpan(params, coreLoops, aicCoreNum);
+            uint32_t end = span;
+            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicCoreNum) {
+                if (loopIdx >= end) {
+                    ++waitUntil;
+                    end += span;
+                }
+                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+
+                WriteCombineTile]=] dispatch "${dispatch}")
+string(REPLACE "int32_t m0, int32_t& syncLoopIdx)"
+    "int32_t m0, int32_t& syncLoopIdx, uint32_t waitUntil)" dispatch "${dispatch}")
+string(REPLACE "aivSubCoreIdx, m0, syncLoopIdx);" "aivSubCoreIdx, m0, syncLoopIdx, waitUntil);" dispatch "${dispatch}")
+string(REPLACE "for (; syncLoopIdx <= groupIdx; syncLoopIdx++)"
+    "for (; syncLoopIdx <= waitUntil; syncLoopIdx++)" dispatch "${dispatch}")
+string(REPLACE "for (; syncLoopIdx < params.expertPerRank; syncLoopIdx++)"
+    "for (; syncLoopIdx < combineFences_; syncLoopIdx++)" dispatch "${dispatch}")
+if(NOT dispatch MATCHES "syncLoopIdx = nextFence" OR NOT dispatch MATCHES "Finalize\\(\\(BatchedDispatch" OR
+   NOT dispatch MATCHES "uint32_t waitUntil = combineFences_" OR NOT dispatch MATCHES "syncLoopIdx <= waitUntil" OR
+   NOT dispatch MATCHES "syncLoopIdx, uint32_t waitUntil\\)" OR NOT dispatch MATCHES "syncLoopIdx < combineFences_")
+    message(FATAL_ERROR "Cannot install matched packed GMM2 and Combine signals")
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")
