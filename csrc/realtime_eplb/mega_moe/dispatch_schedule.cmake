@@ -112,6 +112,21 @@ if(NOT dispatch MATCHES "mega::ActivationBoundary" OR NOT dispatch MATCHES "uint
    OR NOT entry MATCHES "params.balanceActivation = balanceActivation")
     message(FATAL_ERROR "No matching A3 activation schedule")
 endif()
+# The packed prefill path can hold two native routing tiles in a single
+# dispatch. Use the same extent for the prologue UB layout, workspace and
+# both sides of the AIC/AIV chunk loop.
+string(REPLACE "return MegaMoeConfig::GetPermuteChunk(BatchedDispatch);"
+    [=[if constexpr (!BatchedDispatch && std::is_same_v<ElementB, AscendC::int4b_t>) {
+            return vllm_ascend::mega::kPackedChunk;
+        }
+        return MegaMoeConfig::GetPermuteChunk(BatchedDispatch);]=] dispatch "${dispatch}")
+string(REPLACE "RunChunkPrologueCapacity<MegaMoeConfig::DEFAULT_PERMUTE_CHUNK_TOKENS, InputPadding>("
+    [=[constexpr uint32_t tileRows = std::is_same_v<ElementB, AscendC::int4b_t> ?
+                vllm_ascend::mega::kPackedChunk : MegaMoeConfig::DEFAULT_PERMUTE_CHUNK_TOKENS;
+            RunChunkPrologueCapacity<tileRows, InputPadding>(]=] dispatch "${dispatch}")
+if(NOT dispatch MATCHES "return vllm_ascend::mega::kPackedChunk;" OR NOT dispatch MATCHES "RunChunkPrologueCapacity<tileRows")
+    message(FATAL_ERROR "Unrecognized packed dispatch chunk extents")
+endif()
 # The mapping lanes also know the final physical histogram. Feed that
 # histogram into the private permute instead of counting every route twice.
 include(${CMAKE_CURRENT_SOURCE_DIR}/reuse_counts.cmake)

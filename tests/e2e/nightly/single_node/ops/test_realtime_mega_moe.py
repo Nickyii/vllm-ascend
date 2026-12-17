@@ -244,9 +244,12 @@ def main():
     parser.add_argument("--profile-dir")
     parser.add_argument("--profile-case", choices=("hit", "light", "multi", "heavy"), default="multi")
     parser.add_argument("--repetitions", type=int, default=12, help="Paired schedule samples per load pattern")
+    parser.add_argument("--wide-prefill", action="store_true", help="Exercise W4A8 across the 1024-row boundary")
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
     args = parser.parse_args()
+    if args.wide_prefill and not args.packed_int4:
+        parser.error("--wide-prefill requires --packed-int4")
     if args.packed_int4 and args.native_controls:
         parser.error("W4A8 requires the non-indexed, separate shared expert controls")
     if args.repetitions < 1:
@@ -261,7 +264,10 @@ def main():
     world = dist.get_world_size()
     experts, hidden, width = args.shape
     assert experts % world == 0
-    layout = MegaMoeLayout(world, experts // world + 1, args.topk, hidden, width, 1024, packed_int4=args.packed_int4)
+    capacity = 2048 if args.wide_prefill else 1024
+    layout = MegaMoeLayout(
+        world, experts // world + 1, args.topk, hidden, width, capacity, packed_int4=args.packed_int4
+    )
     sym = get_symm_buffer_for_mega_moe(
         group,
         layout.slots * world,
@@ -299,13 +305,13 @@ def main():
         ("cold", 512, 0, True),
         ("hit", 512, 0, True),
         ("replace", 512, masters, True),
-        ("padded", 1024, 3, True),
-        ("mixed", 512, 11, True),
+        ("padded", capacity, 3, True),
+        ("mixed", 1537 if args.wide_prefill else 512, 11, True),
         ("under_minimum", 61, 0, True),
-        ("even", 1024, -1, True),
-        ("light", 1024, -2, True),
-        ("multi", 1024, -6, True),
-        ("heavy", 1024, -12, True),
+        ("even", capacity, -1, True),
+        ("light", 1536 if args.wide_prefill else 1024, -2, True),
+        ("multi", capacity, -6, True),
+        ("heavy", capacity, -12, True),
     ]
     if args.batch_sweep:
         # Compact primary-only dispatch must preserve decode and padding
@@ -313,10 +319,11 @@ def main():
         cases.extend([("mixed_primary", 1024, -1, True), ("padded_primary", 1024, -1, True)])
         # Keep the same logical layer, skew generator and weights for the
         # small and large local batches. Layer zero owns the routed views.
+        sizes = (1024, 1025, 1792) if args.wide_prefill else (256, 768, 1024)
         cases.extend(
             (f"sweep_{label}_{rows}", rows, bias, True)
             for label, bias in (("light", -2), ("multi", -6))
-            for rows in (256, 768, 1024)
+            for rows in sizes
         )
     cases.extend(
         [

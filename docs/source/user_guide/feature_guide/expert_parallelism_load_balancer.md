@@ -133,10 +133,18 @@ supports up to two local W8A8 shared experts with their own projection width.
 They do not consume a routing slot or enter the placement histogram.
 
 The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
-experts per rank, top-k up to 8 and at most 1024 rows per rank. The hidden size and combined gate/up
-widths must be multiples of 512. The numerical test
-below exercises EP16. Check available KV cache capacity after allocating spare
-rows and workspace.
+experts per rank and top-k up to 8. The hidden size and combined gate/up
+widths must be multiples of 512. W8A8 supports up to 1024 rows per rank.
+W4A8 supports up to 2048 rows per rank when each routing core can hold its
+top-k shard. Check available KV cache capacity after allocating spare rows and
+workspace. The numerical test below exercises EP16.
+
+On the verified A3 W4A8 path, the permute prologue, dispatch, GMM and combine
+use the same 2048-row chunk capacity. This lets a single placement cover the
+whole prefill chunk. The count table can then be consumed once and the weight
+transfer can overlap dispatch. The extra workspace scales with the configured
+capacity. Both the chunk size and the placement decisions are private to the
+realtime operator.
 
 ```bash
 torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
@@ -158,7 +166,9 @@ trace of the four-owner case. For a single hot expert with multiple targets,
 use `--profile-case hit`. Set `--repetitions` to increase the default 12 pairs
 per load pattern. To change the layout, pass `--shape EXPERTS HIDDEN GATE_UP_WIDTH`.
 Use `--batch-sweep` to compare 256, 768 and 1024 rows per rank with two
-synthetic load distributions. Its primary-only control skips placement in
+synthetic load distributions. Use `--packed-int4 --wide-prefill --batch-sweep`
+to cover the first row beyond 1024, partial chunks, padding, mixed decode
+and prefill, and full 2048-row groups. The primary-only control skips placement in
 the same kernel and retains the allocated storage. Add `--native-controls`
 to compare the installed operator with and without an allocated spare on
 identical routes. The controls create separate communication groups and

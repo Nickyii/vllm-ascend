@@ -193,6 +193,21 @@ def test_realtime_megamoe_window_and_descriptor_limits():
         MegaMoeLayout(16, 34, 4, 1024, 1024, 64)
 
 
+@pytest.mark.parametrize("capacity", [1025, 1536, 2048])
+def test_packed_prefill_capacity_is_separate_from_int8(capacity):
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    shape = (16, 25, 6, 5120, 4608)
+    layout = MegaMoeLayout(*shape, capacity, packed_int4=True)
+    assert layout.workspace_bytes >= capacity * 16 * 6 * (6 * layout.hidden + 8)
+    payload = capacity * layout.topk * (layout.hidden * 3 + 516)
+    assert layout.window_offset >= 10 * 1024**2 + payload
+    with pytest.raises(ValueError, match="1024 rows"):
+        MegaMoeLayout(*shape, capacity)
+    with pytest.raises(ValueError, match="2048 rows"):
+        MegaMoeLayout(*shape, 2049, packed_int4=True)
+
+
 def test_packed_megamoe_spare_carries_both_compensation_vectors():
     from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
 
@@ -202,8 +217,7 @@ def test_packed_megamoe_spare_carries_both_compensation_vectors():
     assert layout.required_window_bytes >= layout.window_offset + sum(layout.view_sizes) + 2 * 1024**2
     kinds = (torch.int8, torch.int8, torch.int64, torch.int64, torch.float32, torch.float32)
     views = [
-        [torch.empty(n // dtype.itemsize, dtype=dtype)] * 25
-        for n, dtype in zip(layout.view_sizes, kinds, strict=True)
+        [torch.empty(n // dtype.itemsize, dtype=dtype)] * 25 for n, dtype in zip(layout.view_sizes, kinds, strict=True)
     ]
     assert len(layout.descriptors(views)) == 6
     views[-1][-1] = torch.empty(5120, dtype=torch.int32)

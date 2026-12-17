@@ -15,7 +15,7 @@ namespace {
 constexpr int64_t kMiB = 1024 * 1024;
 constexpr int64_t kStepBytes = 512;
 constexpr int64_t kListBytes = 512;
-constexpr int64_t kMaxTokens = 1024;
+constexpr int64_t kMaxTokens = 2048;
 constexpr int64_t kMaxLogical = 512;
 constexpr int64_t kMaxTopK = 8;
 constexpr int64_t kIndexedMaxRoutes = 4096;
@@ -41,6 +41,9 @@ at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t rank
     TORCH_CHECK(topk >= 1 && topk <= kMaxTopK && topk <= (slots - 1) * ranks);
     TORCH_CHECK(k > 0 && k <= 16384 && k % 512 == 0 && width > 0 && width <= 32768 && width % 512 == 0);
     TORCH_CHECK(cores >= 8 && cores <= 32);
+    const auto routing_lanes = cores * 2 - 1;
+    TORCH_CHECK(((capacity + routing_lanes - 1) / routing_lanes) * topk <= 1024,
+                "Realtime MegaMoE top-k shard exceeds the UB tile");
     TORCH_CHECK(shared_count >= 0 && shared_count <= MEGA_MOE_A3_MAX_SHARED_EXPERT_NUM);
     TORCH_CHECK((shared_count == 0 && shared_width == 0) ||
                 (shared_count > 0 && shared_width > 0 && shared_width <= 32768 && shared_width % 512 == 0));
@@ -110,6 +113,11 @@ std::tuple<at::Tensor, at::Tensor> run(
     // Routed weights/scales plus four shared rows. W4A8 adds two
     // routed FP32 compensation rows and executes shared experts separately.
     const bool packed = descriptors.nbytes() == 10 * kListBytes;
+    // The serial solver owns one AIV. The remaining lanes must hold their
+    // active top-k shards in a 1024-entry UB tile and 64 KiB mapped-ID area.
+    TORCH_CHECK(packed || tiling.size(0) <= 1024);
+    TORCH_CHECK(((x.size(0) + cores * 2 - 2) / (cores * 2 - 1)) * ids.size(1) <= 1024);
+    TORCH_CHECK(ids.nbytes() <= 65536);
     TORCH_CHECK((packed ? shared_count == 0 : descriptors.nbytes() == 8 * kListBytes) &&
                 slots > 1 && (slots + 1) * 8 <= kListBytes);
     TORCH_CHECK((tags.numel() == 8 || tags.numel() == 16) && (slots - 1) * tags.numel() <= kMaxLogical);

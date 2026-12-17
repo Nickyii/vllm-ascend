@@ -8,6 +8,7 @@ namespace vllm_ascend::mega {
 using namespace AscendC;
 
 constexpr uint32_t kDescriptorBytes = 512;
+constexpr uint32_t kPackedChunk = 2048;
 constexpr uint32_t kCopyTile = 32 * 1024;
 constexpr uint32_t kPhaseBytes = 1 << 20;
 constexpr uint32_t kCacheLine = 64;

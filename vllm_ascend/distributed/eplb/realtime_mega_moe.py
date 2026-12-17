@@ -28,8 +28,9 @@ class MegaMoeLayout:
     def __post_init__(self):
         if self.ranks not in (8, 16) or not 2 <= self.slots <= 63 or self.ranks * (self.slots - 1) > 512:
             raise ValueError("A3 realtime MegaMoE supports EP8/16 and up to 512 logical experts")
-        if not 1 <= self.topk <= min(8, self.ranks * (self.slots - 1)) or not 1 <= self.capacity <= 1024:
-            raise ValueError("A3 realtime MegaMoE requires top-k <= 8 and at most 1024 rows per rank")
+        capacity_limit = 2048 if self.packed_int4 else 1024
+        if not 1 <= self.topk <= min(8, self.ranks * (self.slots - 1)) or not 1 <= self.capacity <= capacity_limit:
+            raise ValueError(f"A3 realtime MegaMoE requires top-k <= 8 and at most {capacity_limit} rows per rank")
         if self.hidden % 512 or self.width % 512 or not 0 < self.hidden <= 16384 or not 0 < self.width <= 32768:
             raise ValueError("Realtime MegaMoE requires aligned projection sizes")
 
