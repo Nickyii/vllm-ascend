@@ -114,7 +114,9 @@ class MegaMoeLayout:
 class MegaMoeExecution:
     """One stream-ordered workspace shared by the model's routed layers."""
 
-    def __init__(self, layout, layers, min_tokens, device, library=None, *, transfer_slices=1):
+    # Stripe transfers across four primary groups. A zero override is
+    # reserved for the matched early-transfer control in device tests.
+    def __init__(self, layout, layers, min_tokens, device, library=None, *, transfer_slices=4):
         path = library or Path(__file__).resolve().parents[2] / "librealtime_eplb_mega_ops.so"
         if not Path(path).is_file():
             raise RuntimeError("Build realtime MegaMoE against a CANN installation with arch22 MegaMoE headers")

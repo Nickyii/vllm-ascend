@@ -173,3 +173,35 @@ def test_realtime_megamoe_window_and_descriptor_limits():
         MegaMoeLayout(8, 5, 4, 1024, 1024, 1025)
     with pytest.raises(ValueError, match="256"):
         MegaMoeLayout(16, 18, 4, 1024, 1024, 64)
+
+
+def test_realtime_megamoe_shared_activation_and_buffer_contract():
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    # The shared expert has its own width and never occupies a routing slot.
+    layout = MegaMoeLayout(16, 9, 8, 1024, 1024, 128)
+    shared = {
+        "shared_l1_weights": [torch.empty(1024, 2048, dtype=torch.int8)],
+        "shared_l2_weights": [torch.empty(1024, 1024, dtype=torch.int8)],
+        "shared_l1_weights_sf": [torch.empty(2048, dtype=torch.int64)],
+        "shared_l2_weights_sf": [torch.empty(1024, dtype=torch.int64)],
+    }
+    configured, views, tables = layout.bind_shared(shared, {"activation_clamp": 6.0})
+    assert configured.slots == layout.slots
+    assert configured.shared_count == 1 and configured.shared_width == 2048
+    assert configured.activation_clamp == 6.0
+    assert configured.workspace_bytes > layout.workspace_bytes
+    assert configured.required_window_bytes == layout.required_window_bytes
+    assert all(row[:2] == [8, view[0].data_ptr()] for row, view in zip(tables, views, strict=True))
+    without, views, tables = layout.bind_shared({}, {"activation_clamp": None})
+    assert without == layout and not views and len(tables) == 4
+    with pytest.raises(ValueError, match="nonnegative"):
+        layout.bind_shared(None, {"activation_clamp": -1})
+    with pytest.raises(ValueError, match="SwiGLU"):
+        layout.bind_shared(None, {"activation": "situglu"})
+    with pytest.raises(ValueError, match="W8A8"):
+        layout.bind_shared({**shared, "shared_weight1_type": 29}, {})
+    with pytest.raises(ValueError, match="Missing"):
+        layout.bind_shared({**shared, "shared_l1_weights_sf": None}, {})
+    with pytest.raises(ValueError, match="Unexpected"):
+        layout.bind_shared({**shared, "shared_l2_weights_sf": [torch.empty(512, dtype=torch.int64)]}, {})
