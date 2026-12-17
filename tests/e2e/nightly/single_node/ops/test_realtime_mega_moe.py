@@ -114,7 +114,7 @@ def measure(impl, sym, x, logical, scores, mask, active, views, group):
     return {"miss_us": elapsed(True), "hit_us": elapsed(False), "primary_us": elapsed(False, False)}
 
 
-def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, profile_dir=None):
+def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, profile_dir=None, repetitions=12):
     """Matched miss/hit samples. Keep reset and result transfers outside the events."""
     rank = dist.get_rank(group)
     options = (0, 1, 2, 4)
@@ -154,7 +154,7 @@ def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, pro
         runs.append((slices, cold, start, end))
 
     dist.barrier(group)
-    for rep in range(12):
+    for rep in range(repetitions):
         # Rotate the starting schedule, reverse direction on alternate cycles.
         order = options[rep % len(options) :] + options[: rep % len(options)]
         for slices in order if rep % 2 == 0 else reversed(order):
@@ -191,9 +191,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ablate", action="store_true")
     parser.add_argument("--profile-dir")
+    parser.add_argument("--profile-case", choices=("hit", "light", "multi", "heavy"), default="multi")
+    parser.add_argument("--repetitions", type=int, default=12, help="Paired schedule samples per load pattern")
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
     args = parser.parse_args()
+    if args.repetitions < 1:
+        parser.error("--repetitions must be positive")
     rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(rank)
     torch.npu.config.allow_internal_format = True
@@ -356,7 +360,8 @@ def main():
                 active,
                 views,
                 group,
-                args.profile_dir if case == "multi" else None,
+                args.profile_dir if case == args.profile_case else None,
+                args.repetitions,
             )
         results = [None] * world
         dist.all_gather_object(results, checks)

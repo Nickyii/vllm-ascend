@@ -105,7 +105,9 @@ experts. Use the same command with `--ablate` to compare early transfers with
 one, two and four transfer stripes. Each variant starts with a cleared spare
 for the numerical check. Timed samples alternate forced misses with resident
 hits. Add `--profile-dir /tmp/realtime-mega-profile` for a separate rank-zero
-trace. To change the layout, pass `--shape EXPERTS HIDDEN GATE_UP_WIDTH`.
+trace of the four-owner case. For a single hot expert with multiple targets,
+use `--profile-case hit`. Set `--repetitions` to increase the default 12 pairs
+per load pattern. To change the layout, pass `--shape EXPERTS HIDDEN GATE_UP_WIDTH`.
 Use `--batch-sweep` to compare 256, 768 and 1024 rows per rank with two
 synthetic load distributions. Its primary-only control retains the spare
 and skips placement in the same kernel.
