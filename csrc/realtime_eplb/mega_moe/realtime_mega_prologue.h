@@ -47,6 +47,7 @@ struct Prologue {
     uint64_t epoch, windowOffset;
     uint32_t slices{0}, fanout{0};
     bool receive{false};
+    bool primaryLayout{false};
     uint32_t sendExpert, sendTarget, notifyTarget, stripeId, stripeSize;
     GM_ADDR ids;
     GM_ADDR xMask{nullptr};
@@ -205,7 +206,7 @@ struct Prologue {
         }
         auto routes = Local<int32_t>(0, 1024);
         auto masks = Local<uint8_t>(4096, 1024);
-        auto pending = Local<int32_t>(8192, 1024);
+        auto pending = Local<int32_t>(12288, 1024);
         auto prefix = Local<int32_t>(16384, lanes * experts);
         auto totals = Local<int32_t>(102400, ranks * experts);
         auto bins = Local<int32_t>(122880, experts + ranks);
@@ -234,6 +235,13 @@ struct Prologue {
                 }
                 const uint32_t primary = e + e / masters;
                 routes.SetValue(pos, primary);
+                // Keep the original logical histogram alive until the global
+                // decision. Mixed shards may have valid decode rows that did
+                // not participate in placement.
+                if (primaryLayout && shardCounts != nullptr && countRow != active) {
+                    auto local = Local<int32_t>(8192, experts);
+                    local.SetValue(e, local.GetValue(e) + (countRow ? 1 : -1));
+                }
                 if (countRow) {
                     bins.SetValue(primary, bins.GetValue(primary) + 1);
                 }
@@ -247,19 +255,20 @@ struct Prologue {
 
     __aicore__ inline void FinishRoutes(uint32_t size)
     {
+        const uint32_t width = primaryLayout ? experts : experts + ranks;
         auto bins = Local<int32_t>(122880, experts + ranks);
         if (end == begin) {
             if (shardCounts != nullptr && lane > 0) {
                 Duplicate(bins, 0, experts + ranks);
                 Fence<HardEvent::V_MTE3>();
-                DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * (experts + ranks)], bins, experts + ranks);
+                DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * width], bins, width);
                 PipeBarrier<PIPE_ALL>();
             }
             return;
         }
         auto routes = Local<int32_t>(0, 1024);
         if (size != 0) {
-            auto pending = Local<int32_t>(8192, 1024);
+            auto pending = Local<int32_t>(12288, 1024);
             auto prefix = Local<int32_t>(16384, lanes * experts);
             const uint32_t words = experts + 2 * ranks;
             auto table = Local<int32_t>(98304, words);
@@ -293,7 +302,8 @@ struct Prologue {
         }
         Fence<HardEvent::S_MTE3>();
         if (shardCounts != nullptr) {
-            DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * (experts + ranks)], bins, experts + ranks);
+            auto published = primaryLayout ? Local<int32_t>(8192, experts) : bins;
+            DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * width], published, width);
         }
         EplbCopyUb2Gm(Global<int32_t>(mapped)[begin * topK], routes, (end - begin) * topK);
         PipeBarrier<PIPE_ALL>();
@@ -505,6 +515,7 @@ struct Prologue {
         DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
         Fence<HardEvent::MTE2_S>();
         const bool moved = plan.GetValue(0) > 0;
+        primaryLayout = primaryLayout && !moved;
         FinishRoutes(moved ? pending : 0);
         if (!moved) {
             SyncAll<true>();

@@ -32,6 +32,19 @@ string(REPLACE "syncgmm1Idx++;\n\n                prevGroupSum1 += currentM;"
 string(REPLACE "__aicore__ inline void Process();"
     "__aicore__ inline void Process();\n    vllm_ascend::mega::Prologue* placement{nullptr};"
     entry "${entry}")
+# Hide the unused trailing slot without touching the registered tensor lists.
+# The logical IDs are compact and the spare is last on every rank.
+string(REPLACE "    vllm_ascend::mega::Prologue* placement{nullptr};"
+    [=[    vllm_ascend::mega::Prologue* placement{nullptr};
+    __aicore__ inline void UsePrimaryLayout()
+    {
+        --expertPerRank_;
+        --listLen_;
+        common_.expertPerRank = expertPerRank_;
+        common_.listLen = listLen_;
+        common_.moeExpertNum = expertPerRank_ * epWorldSize_;
+        useBatchedDispatch_ = false;
+    }]=] entry "${entry}")
 string(REPLACE "params.sharedExpertNum = sharedExpertNum_;"
     "params.sharedExpertNum = sharedExpertNum_;\n        params.placement = placement;"
     entry "${entry}")

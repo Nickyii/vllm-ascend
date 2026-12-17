@@ -42,6 +42,7 @@ __aicore__ inline void RunRealtimeMegaMoe(
         auto info = LoadRealtimeTiling<MegaMoeTilingDataQuant>(tiling);
         plan.Init(context, ids, prefill, descriptors, workspace, tags, info.common, minTokens, epoch, offset);
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
+        plan.primaryLayout = !Indexed;
         if (prefill != nullptr && !info.common.useBatchedDispatch && plan.masters >= 4 &&
             plan.lanes >= 2 * plan.ranks && info.common.recvRoundsMax == 1) {
             plan.slices = slices < plan.masters ? slices : 0;
@@ -58,6 +59,36 @@ __aicore__ inline void RunRealtimeMegaMoe(
         plan.Run();
     }
     Kernel op;
+    bool primaryLayout = false;
+#ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
+    if constexpr (!Indexed) {
+        // AIC and AIV must agree on the physical stride before dispatch.
+        // Reuse the completed transfer counter. All AIVs have crossed the
+        // planning barrier, so the producer has already published this epoch.
+        if ASCEND_IS_AIV {
+            primaryLayout = plan.primaryLayout;
+            if (primaryLayout && plan.lane == 0) {
+                auto zero = vllm_ascend::mega::Local<int32_t>(0, 8);
+                zero.SetValue(0, 0);
+                vllm_ascend::mega::Fence<AscendC::HardEvent::S_MTE3>();
+                EplbCopyUb2Gm(vllm_ascend::mega::Global<int32_t>(tokens)[plan.masters], zero, 1);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            if (prefill != nullptr) {
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(0);
+            }
+        }
+        if ASCEND_IS_AIC {
+            primaryLayout = prefill == nullptr;
+            if (prefill != nullptr) {
+                AscendC::CrossCoreWaitFlag<0x2>(0);
+                auto counter = reinterpret_cast<__gm__ int32_t*>(workspace + (1 << 18));
+                gm_dcci(counter);
+                primaryLayout = *counter == 0;
+            }
+        }
+    }
+#endif
 #ifdef VLLM_ASCEND_EPLB_PERMUTE_HOOK
     if ASCEND_IS_AIV {
         op.eplbCounts = plan.shardCounts;
@@ -74,10 +105,16 @@ __aicore__ inline void RunRealtimeMegaMoe(
     // Only the routed lists participate in placement. MegaMoE schedules
     // shared experts locally and combines their result using its own epilogue.
     GM_ADDR shared = descriptors + 4 * stride;
-    op.Init(context, x, workspace, weights, descriptors, descriptors + stride, descriptors + 2 * stride,
+    op.Init(context, x, primaryLayout ? ids : workspace, weights, descriptors, descriptors + stride,
+            descriptors + 2 * stride,
             descriptors + 3 * stride, nullptr, nullptr, mask, nullptr, shared, shared + stride,
             shared + 2 * stride, shared + 3 * stride, nullptr, nullptr, nullptr, out, tokens,
             workspace + vllm_ascend::mega::kPhaseBytes, tiling);
+#ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
+    if (primaryLayout) {
+        op.UsePrimaryLayout();
+    }
+#endif
     op.Process();
 }
 #endif
