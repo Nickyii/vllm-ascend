@@ -130,6 +130,180 @@ endif()
 # The mapping lanes also know the final physical histogram. Feed that
 # histogram into the private permute instead of counting every route twice.
 include(${CMAKE_CURRENT_SOURCE_DIR}/reuse_counts.cmake)
+# Build the packed activation specialization before the stock include guard.
+# Only the private extension gets this path. Other installed versions retain
+# their original kernel and event ordering.
+set(_activation "${_mega}/utils/block_epilogue_w4a8post_pertoken_swiglu.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_activation}")
+file(SHA256 "${_activation}" _activation_sha)
+if(_activation_sha STREQUAL "220db2cc4a849d5b4153c9eefc02af4c09aac7f555632580bca5274c626a62ff")
+    file(READ "${_activation}" activation)
+    foreach(_name gated_activation.hpp swiglu_epilogue_common.hpp get_tensor_addr.hpp)
+        string(REPLACE "#include \"${_name}\"" "#include \"utils/${_name}\"" activation "${activation}")
+    endforeach()
+    string(REPLACE [=[uint32_t stageId)
+    {
+        auto& ubC = ubCList[stageId];
+        auto& ubWeightAux = ubWeightAuxList[stageId];
+
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>]=] [=[uint32_t stageId, bool reuseAux = false)
+    {
+        auto& ubC = ubCList[stageId];
+        auto& ubWeightAux = ubWeightAuxList[stageId];
+
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>]=] activation "${activation}")
+    string(REPLACE "DataCopyPad(ubWeightAux, weightAux[tileOffset], copyParams, padParams);"
+        [=[if (!reuseAux) {
+            DataCopyPad(ubWeightAux, weightAux[tileOffset], copyParams, padParams);]=] activation "${activation}")
+    string(REPLACE "DataCopyPad(ubWeightAux[TILE_LENGTH], weightAux[branchLength + tileOffset], copyParams, padParams);"
+        [=[    DataCopyPad(ubWeightAux[TILE_LENGTH], weightAux[branchLength + tileOffset], copyParams, padParams);
+        }]=] activation "${activation}")
+    # Expert rows are contiguous, including the last replica. Walk the
+    # table only when the source changes and retain the correction vector
+    # separately for each UB stage. Do not reuse state across activations.
+    string(REPLACE "    void RunScalarSwigluRows("
+        [=[    void StageRoutedRow(AscendC::GlobalTensor<ElementC> const& gmC,
+                        AscendC::GlobalTensor<int32_t> const& counts, __gm__ float* weights,
+                        uint32_t groups, uint32_t ranks, int32_t lists, uint32_t row, uint32_t rowBase,
+                        uint32_t width, uint32_t stride, uint32_t stage, uint32_t& group,
+                        uint32_t& groupEnd, uint32_t& cachedGroup)
+    {
+        while (rowBase + row >= groupEnd && group + 1 < groups) {
+            ++group;
+            groupEnd += counts((ranks - 1) * groups + group);
+        }
+        const bool hit = cachedGroup == group;
+        AscendC::GlobalTensor<float> aux;
+        if (!hit) {
+            auto addr = reinterpret_cast<__gm__ float*>(GetTensorAddr<float>(
+                lists == 1 ? 0 : group, reinterpret_cast<GM_ADDR>(weights)));
+            aux.SetGlobalBuffer(lists == 1 ? addr + group * width * 2 : addr);
+            cachedGroup = group;
+        }
+        LoadTile(gmC[row * stride * 2], aux, width, 0, width, stride, stage, hit);
+    }
+
+    CATLASS_DEVICE
+    void RunScalarSwigluRows(]=] activation "${activation}")
+    # Limit loop substitutions to the routed epilogue, never shared experts.
+    string(FIND "${activation}" "    void RunScalarSwigluRows(" _start)
+    string(FIND "${activation}" "    // Dense shared-expert variant." _end)
+    if(_start LESS 1 OR _end LESS _start)
+        message(FATAL_ERROR "Missing routed W4 activation loop")
+    endif()
+    math(EXPR _len "${_end} - ${_start}")
+    string(SUBSTRING "${activation}" 0 ${_start} _head)
+    string(SUBSTRING "${activation}" ${_start} ${_len} _loop)
+    string(SUBSTRING "${activation}" ${_end} -1 _tail)
+    string(REPLACE "constexpr float DEFAULT_MUL_SCALE = 16.0f;"
+        [=[constexpr float DEFAULT_MUL_SCALE = 16.0f;
+        const bool pipeline = branchLength <= TILE_LENGTH && branchLength > 0 && tasksForIdx > 1;
+        uint32_t group = 0, groupEnd = 0;
+        uint32_t tags[2] = {expertPerRank, expertPerRank};
+        if (pipeline) {
+            groupEnd = cumsumMM((EP - 1) * expertPerRank);
+            StageRoutedRow(gmC, cumsumMM, gmWeightAux, expertPerRank, EP, listLen, loopStartIdx, MOffset,
+                           branchLength, gmmOutPreRowStride, 0, group, groupEnd, tags[0]);
+        }]=] _loop "${_loop}")
+    string(REPLACE [=[auto weightAux = GetExpertWeightAux(cumsumMM, MOffset + loopIdx, expertPerRank, EP, listLen, gmWeightAux,
+                                                shapeC, weightAuxOffset);]=]
+        [=[const uint32_t stage = (loopIdx - loopStartIdx) & 1;
+            AscendC::GlobalTensor<float> weightAux;
+            if (!pipeline) {
+                weightAux = GetExpertWeightAux(cumsumMM, MOffset + loopIdx, expertPerRank, EP, listLen,
+                                               gmWeightAux, shapeC, weightAuxOffset);
+            }]=] _loop "${_loop}")
+    string(REPLACE [=[AccumulateSwigluRowMax(gmTileC, branchLength, gmmOutPreRowStride, tileCount, perTokenScale, activationClamp,
+                                   weightAux[weightAuxOffset], DEFAULT_MUL_SCALE);]=]
+        [=[if (pipeline) {
+                if (loopIdx + 1 < loopStartIdx + tasksForIdx) {
+                    StageRoutedRow(gmC, cumsumMM, gmWeightAux, expertPerRank, EP, listLen, loopIdx + 1, MOffset,
+                                   branchLength, gmmOutPreRowStride, stage ^ 1, group, groupEnd, tags[stage ^ 1]);
+                }
+                ResetRowAbsMax();
+                ComputeLoadedTile(stage, branchLength, perTokenScale, activationClamp, DEFAULT_MUL_SCALE);
+                AccumulateRowAbsMax(branchLength);
+            } else {
+                AccumulateSwigluRowMax(gmTileC, branchLength, gmmOutPreRowStride, tileCount, perTokenScale,
+                                       activationClamp, weightAux[weightAuxOffset], DEFAULT_MUL_SCALE);
+            }]=] _loop "${_loop}")
+    string(REPLACE [=[WriteQuantizedSwigluRow(gmTileC, branchLength, gmmOutPreRowStride, gmTileD, tileCount, perTokenScale,
+                                    activationClamp, quantMultiplier, weightAux[weightAuxOffset], DEFAULT_MUL_SCALE);]=]
+        [=[if (pipeline) {
+                QuantizeAndCopyTile(stage, gmTileD, branchLength, 0, branchLength, quantMultiplier);
+            } else {
+                WriteQuantizedSwigluRow(gmTileC, branchLength, gmmOutPreRowStride, gmTileD, tileCount, perTokenScale,
+                                        activationClamp, quantMultiplier, weightAux[weightAuxOffset], DEFAULT_MUL_SCALE);
+            }]=] _loop "${_loop}")
+    if(NOT activation MATCHES "bool reuseAux =" OR NOT _loop MATCHES "if \\(!pipeline\\)" OR
+       NOT _loop MATCHES "ComputeLoadedTile\\(stage, branchLength" OR NOT _loop MATCHES "QuantizeAndCopyTile\\(stage, gmTileD")
+        message(FATAL_ERROR "Packed activation pipeline mismatch")
+    endif()
+    file(WRITE "${_eplb_schedule}/realtime_activation.hpp" "${_head}${_loop}${_tail}")
+    string(REPLACE "#include \"mega_moe_kernel_a2_int8.hpp\""
+        "#include \"realtime_activation.hpp\"\n#include \"mega_moe_kernel_a2_int8.hpp\"" entry "${entry}")
+    message(STATUS "Realtime MegaMoE: streaming expert activation")
+endif()
+# Pipeline a large physical replica inside the W4A8 GMM1 pass. AIC publishes
+# only full M tiles while GMM2 consumes the original single ready signal.
+string(REPLACE "if (params.balanceActivation && rounds == 1)"
+    "if (params.balanceActivation && rounds == 1 && !std::is_same_v<ElementB, AscendC::int4b_t>)" dispatch "${dispatch}")
+string(REPLACE "    uint32_t nSyncSwiglu;"
+    [=[    uint32_t nSyncSwiglu;
+    bool splitSpare_{false};
+
+    CATLASS_DEVICE uint32_t SparePrefix(Params const& params, uint32_t group, uint32_t tokens)
+    {
+        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch && !MASK_ROUTING) {
+            constexpr uint32_t block = L1TileShape::M / GATE_UP_ROWS_PER_TOKEN;
+            if (params.balanceActivation && group + 1 == params.expertPerRank && tokens >= 16 * block) {
+                return tokens / (2 * block) * block;
+            }
+        }
+        return 0;
+    }]=] dispatch "${dispatch}")
+string(REPLACE [=[uint32_t coreLoops = RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx, currentM, startCoreIdx,
+                                               syncGroupIdx, readyExperts, w1PrefetchRangeThisRound, gmB1,
+                                               gmGroupOffsetA, gmGroupOffsetB, gmGroupOffsetC);]=]
+    [=[const uint32_t leading = SparePrefix(params, groupIdx, currentM / GATE_UP_ROWS_PER_TOKEN)
+                                     * GATE_UP_ROWS_PER_TOKEN;
+            uint32_t coreLoops = 0;
+            if (leading != 0) {
+                coreLoops = RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx, leading, startCoreIdx,
+                    syncGroupIdx, readyExperts, w1PrefetchRangeThisRound, gmB1, gmGroupOffsetA,
+                    gmGroupOffsetB, gmGroupOffsetC);
+                NotifyGmm1Expert(params, blockMmad, groupIdx, syncLoopIdx, chunkIdx);
+            }
+            coreLoops += RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx, currentM - leading,
+                (startCoreIdx + coreLoops) % coreNum, syncGroupIdx, readyExperts, w1PrefetchRangeThisRound, gmB1,
+                gmGroupOffsetA + leading * params.gmm1InputExpertSlotWidth, gmGroupOffsetB,
+                gmGroupOffsetC + leading * params.gmmOutPreRowStride);]=] dispatch "${dispatch}")
+string(REPLACE "            AccumulateSingleDequantRows(currentM, params.maxOutputSize, dequantSumTemp);"
+    [=[            const uint32_t leading = SparePrefix(params, groupIdx, currentM);
+            if (leading != 0) {
+                splitSpare_ = true;
+                dequantSum[++nSyncSwiglu] = dequantSumTemp + leading;
+            }
+            AccumulateSingleDequantRows(currentM, params.maxOutputSize, dequantSumTemp);]=] dispatch "${dispatch}")
+string(REPLACE "        nSyncSwiglu = 0;" "        nSyncSwiglu = 0;\n        splitSpare_ = false;" dispatch "${dispatch}")
+string(REPLACE [=[            AscendC::SyncAll<true>();
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SYNCFLAGV2C + chunkIdx * PERMUTE_CHUNK_FLAG_STRIDE);
+        }
+    }
+
+    template <class ActivationEpilogue>]=]
+    [=[            AscendC::SyncAll<true>();
+            if (!(splitSpare_ && syncIdx + 2 == nSyncSwiglu)) {
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SYNCFLAGV2C + chunkIdx * PERMUTE_CHUNK_FLAG_STRIDE);
+            }
+        }
+    }
+
+    template <class ActivationEpilogue>]=] dispatch "${dispatch}")
+if(NOT dispatch MATCHES "coreLoops \\+= RunGmm1Expert" OR NOT dispatch MATCHES "dequantSumTemp \\+ leading"
+   OR NOT dispatch MATCHES "syncIdx \\+ 2 == nSyncSwiglu")
+    message(FATAL_ERROR "Cannot install packed spare activation boundaries")
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")

@@ -148,6 +148,15 @@ transfer can overlap dispatch. The extra workspace scales with the configured
 capacity. Both the chunk size and the placement decisions are private to the
 realtime operator.
 
+On the audited A3 packed prefill schedule, a large spare can signal
+activation after the first tile-aligned half of its gate/up projection.
+Both halves share a single completion signal to the down projection.
+For activation rows that fit in one UB tile, the vector cores prefetch
+the next row and reuse the current expert's compensation vector in each
+ping-pong buffer. Longer rows use the original tiled loop. CMake checks the
+toolkit headers before generating these private specializations in the build
+directory. Installed CANN headers and the native operator stay unchanged.
+
 The packed W4A8 planner first looks for resident copies of the selected
 experts. It can reuse an idle spare or exchange two destinations while
 preserving existing hits and the planned peak. Once destinations are final,
