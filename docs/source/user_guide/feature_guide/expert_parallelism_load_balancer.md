@@ -109,12 +109,15 @@ vllm serve "$MODEL" \
     --additional-config '{"enable_flashcomm1":true,"enable_fused_mc2":2,"eplb_config":{"mode":"realtime"}}'
 ```
 
-The communicator value satisfies the EPLB configuration contract. With
-`enable_fused_mc2=2`, the fused operator moves replicas via the MegaMoE peer
-window and the shared expert runs separately. The realtime serving validator
-accepts `0` for standalone realtime EPLB and `2` for this mixed kernel.
-Shared-expert fusion is tested directly at the operator level. To use native
-MegaMoE, disable EPLB and remove both EPLB configuration sections.
+The communicator value satisfies the EPLB configuration contract. Set
+`enable_fused_mc2` to `0` for standalone realtime EPLB. Both MegaMoE modes
+move replicas through the peer window. Mode `2` runs the shared expert
+separately. Mode `3` also fuses eligible local shared experts. For tensor
+parallelism, set `enable_shared_expert_dp` to `true` so each rank has the
+complete shared weights. The existing shared expert checks still apply.
+Confirm the number of attached experts in the realtime kernel initialization
+log before comparing modes. For a native MegaMoE reference, keep the same
+MegaMoE mode, disable EPLB and remove both EPLB configuration sections.
 
 The fused implementation requires eager execution, matching ordered EP and
 MC2 groups, linear placement, BF16 activations and SwiGLU with an optional
@@ -130,9 +133,12 @@ requires two FP32 compensation vectors. The six views share one completion
 epoch. INT4 preprocessing owns its events within the token-pulling cores,
 so the transfer cores skip the INT8 dispatch ping-pong handshake. W4A8
 retains the native precision-compensation epilogue.
-Shared experts run separately in this configuration. The W8A8 operator also
-supports up to two local W8A8 shared experts with their own projection width.
-They do not consume a routing slot or enter the placement histogram.
+In mode `3`, both W8A8 and W4A8 routed experts can run alongside up to two
+local W8A8 shared experts with a separate projection width. Shared experts
+read the original input and use their own INT8 weights, scales and workspace.
+They do not consume a routing slot or enter the placement histogram. Mixed
+W4A8/W8A8 execution requires the verified A3 dispatch schedule. Rebuild the
+operator and the host binding together when upgrading.
 
 The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
 experts per rank and top-k up to 8. The hidden size and combined gate/up
@@ -209,7 +215,9 @@ torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_meg
 
 For packed W4A8, append `--packed-int4 --shape 384 5120 4608 --topk 6` to
 the command. This tests the compensation vectors as well as both packed
-weight matrices and their scales.
+weight matrices and their scales. It checks fused INT8 shared experts with
+equal and different projection widths, two shared experts, a full prefill
+chunk and a decode-only batch.
 
 The check compares valid outputs with native MegaMoE and validates the physical
 assignments against standalone Solve. For W4A8 the reference additionally

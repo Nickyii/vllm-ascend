@@ -24,7 +24,7 @@ __aicore__ inline T LoadRealtimeTiling(GM_ADDR address)
 #undef GET_TILING_DATA_WITH_STRUCT
 #include "realtime_mega_prologue.h"
 
-template <bool Indexed, bool Packed = false>
+template <bool Indexed, bool Packed = false, bool MixedShared = false>
 __aicore__ inline void RunRealtimeMegaMoe(
     GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
     GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
@@ -33,8 +33,11 @@ __aicore__ inline void RunRealtimeMegaMoe(
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
     // W4A8 uses the native A3 precision-compensation epilogue.
     using Weight = std::conditional_t<Packed, AscendC::int4b_t, int8_t>;
+    // Shared experts receive the original activation and use INT8 weights.
+    // Splitting the activation into two INT4 rows is routed-only.
+    using SharedWeight = std::conditional_t<MixedShared, int8_t, Weight>;
     using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, Weight, bfloat16_t, false, false, true, false,
-                                       false, Weight, true, false, Indexed, Indexed>;
+                                       false, SharedWeight, true, false, Indexed, Indexed>;
 #else
     using Weight = std::conditional_t<Packed, AscendC::int4b_t, int8_t>;
     using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, Weight, bfloat16_t, false, false, true, false>;
@@ -172,12 +175,30 @@ extern "C" __global__ __aicore__ void realtime_eplb_mega_moe_w4a8(
 #endif
 }
 
+extern "C" __global__ __aicore__ void realtime_eplb_mega_moe_w4a8_shared_int8(
+    GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
+    GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__CCE_AICORE__)
+    RunRealtimeMegaMoe<false, true, true>(context, x, ids, weights, descriptors, mask, out, tokens, workspace,
+                             tiling, prefill, tags, minTokens, epoch, offset, slices);
+#endif
+}
+
 extern "C" void launch_realtime_eplb_mega_moe(
     uint32_t blocks, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* weights,
     uint8_t* descriptors, uint8_t* mask, uint8_t* out, uint8_t* tokens, uint8_t* workspace, uint8_t* tiling,
     uint8_t* prefill, uint8_t* tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices,
     uint32_t variant)
 {
+    if (variant == 3) {
+        realtime_eplb_mega_moe_w4a8_shared_int8<<<blocks, nullptr, stream>>>(
+            context, x, ids, weights, descriptors, mask, out, tokens, workspace, tiling,
+            prefill, tags, minTokens, epoch, offset, slices);
+        return;
+    }
     if (variant == 2) {
         realtime_eplb_mega_moe_w4a8<<<blocks, nullptr, stream>>>(context, x, ids, weights, descriptors,
                                                                 mask, out, tokens, workspace, tiling,

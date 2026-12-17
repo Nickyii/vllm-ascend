@@ -20,6 +20,9 @@ ascendc_include_directories(realtime_eplb_mega PRIVATE
     ${_mc2}
     ${ASCEND_HOME_PATH}/include)
 add_library(realtime_eplb_mega_ops SHARED mega_moe_binding.cpp)
+if(_eplb_schedule)
+    target_compile_definitions(realtime_eplb_mega_ops PRIVATE VLLM_ASCEND_EPLB_MIXED_SHARED=1)
+endif()
 target_include_directories(realtime_eplb_mega_ops PRIVATE ${_mega})
 target_link_directories(realtime_eplb_mega_ops PRIVATE ${TORCH_NPU_PATH}/lib ${ASCEND_HOME_PATH}/lib64)
 target_link_libraries(realtime_eplb_mega_ops PRIVATE realtime_eplb_mega ${TORCH_LIBRARIES} torch_npu ascendcl)

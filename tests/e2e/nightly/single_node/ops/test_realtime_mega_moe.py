@@ -349,7 +349,7 @@ def main():
     if args.wide_prefill and not args.packed_int4:
         parser.error("--wide-prefill requires --packed-int4")
     if args.packed_int4 and args.native_controls:
-        parser.error("W4A8 requires the non-indexed, separate shared expert controls")
+        parser.error("The indexed native controls require W8A8 routed experts")
     if args.min_tokens < 1:
         parser.error("--min-tokens must be positive")
     if args.repetitions < 1:
@@ -394,7 +394,7 @@ def main():
             dispatch_quant_mode=2,
             dispatch_quant_out_dtype=258,
         )
-    impl = MegaMoeExecution(layout, 5, args.min_tokens, device)
+    impl = MegaMoeExecution(layout, 7, args.min_tokens, device)
     torch.ops.load_library(str(Path(runtime_module.__file__).resolve().parents[2] / "librealtime_eplb_ops.so"))
     views = make_views(layout, rank, device)
     if rank == 0:
@@ -434,7 +434,7 @@ def main():
         ]
     )
     if layout.packed_int4:
-        cases = [case for case in cases if not case[0].startswith("shared")]
+        cases.extend([("shared_prefill", capacity, 0, True), ("shared_decode", 33, 0, False)])
     for case, m, hot, prefill in cases:
         # A physical layer owns its own spare. Do not alias rows in this test.
         if case == "clamped" or case.startswith("shared"):
@@ -458,10 +458,24 @@ def main():
             index = 1
             activation = {"activation_clamp": 0.5}
         if case.startswith("shared"):
-            index = {"shared": 2, "shared_independent": 3, "shared_pair": 4}[case]
+            index = {
+                "shared": 2,
+                "shared_independent": 3,
+                "shared_pair": 4,
+                "shared_prefill": 5,
+                "shared_decode": 6,
+            }[case]
             count = 2 if case == "shared_pair" else 1
             width = 1024 if layout.width != 1024 else 2048
-            shape = replace(layout, width=width if case == "shared_independent" else layout.width, slots=count + 1)
+            shape = replace(
+                layout,
+                width=width if case == "shared_independent" else layout.width,
+                slots=count + 1,
+                capacity=min(layout.capacity, 1024),
+                packed_int4=False,
+            )
+            if layout.packed_int4:
+                activation = {"activation_clamp": 10.0}
             local = make_views(shape, rank + world, device)
             shared = dict(
                 shared_l1_weights=local[0][:count],

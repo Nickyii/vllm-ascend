@@ -11,6 +11,34 @@ import torch
 from vllm_ascend.distributed.eplb.realtime import RealtimeEplb, _transfer_plan_stride
 
 
+@pytest.mark.parametrize("mode", [2, 3])
+def test_realtime_mega_moe_rejects_unsupported_parallel_layouts(mode):
+    from vllm_ascend.platform import _validate_realtime_eplb_config
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_dbo=False,
+            tensor_parallel_size=8,
+            data_parallel_size=2,
+            expert_placement_strategy="linear",
+            eplb_config=SimpleNamespace(num_redundant_experts=16, log_balancedness=False, communicator="hixl"),
+        ),
+        additional_config={"enable_fused_mc2": mode},
+        model_config=SimpleNamespace(enforce_eager=True, runner_type="generate"),
+        speculative_config=None,
+        lora_config=None,
+    )
+    _validate_realtime_eplb_config(config)
+    config.parallel_config.data_parallel_size = 3
+    config.parallel_config.eplb_config.num_redundant_experts = 24
+    with pytest.raises(ValueError, match="EP8 or EP16"):
+        _validate_realtime_eplb_config(config)
+
+
 def test_compact_and_padded_host_plans_select_the_same_expert():
     for ranks, stride in ((8, 32), (16, 16), (24, 32), (32, 32)):
         assert _transfer_plan_stride(ranks) == stride
@@ -244,11 +272,12 @@ def test_megamoe_dp_dummy_and_short_peers_still_enter_planning():
     assert runtime.active_rows is None
 
 
-def test_realtime_megamoe_shared_activation_and_buffer_contract():
+@pytest.mark.parametrize("packed", [False, True])
+def test_realtime_megamoe_shared_activation_and_buffer_contract(packed):
     from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
 
     # The shared expert has its own width and never occupies a routing slot.
-    layout = MegaMoeLayout(16, 9, 8, 1024, 1024, 128)
+    layout = MegaMoeLayout(16, 9, 8, 1024, 1024, 128, packed_int4=packed)
     shared = {
         "shared_l1_weights": [torch.empty(1024, 2048, dtype=torch.int8)],
         "shared_l2_weights": [torch.empty(1024, 1024, dtype=torch.int8)],

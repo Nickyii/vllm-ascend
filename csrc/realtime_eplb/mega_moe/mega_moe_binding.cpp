@@ -33,7 +33,7 @@ int64_t indexed_workspace(int64_t rows, int64_t topk, int64_t ranks, int64_t slo
 // Prepare every legal row count once. A forward only selects the table row.
 at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t ranks,
                         int64_t slots, int64_t topk, int64_t cores, int64_t shared_count,
-                        int64_t shared_width, std::optional<double> clamp)
+                        int64_t shared_width, std::optional<double> clamp, bool packed)
 {
     static_assert(sizeof(MegaMoeTilingDataQuant) <= kStepBytes);
     TORCH_CHECK(capacity > 0 && capacity <= kMaxTokens && (ranks == 8 || ranks == 16));
@@ -49,7 +49,10 @@ at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t rank
                 (shared_count > 0 && shared_width > 0 && shared_width <= 32768 && shared_width % 512 == 0));
     TORCH_CHECK(!clamp || (*clamp >= 0 && *clamp <= std::numeric_limits<float>::max()));
     const int64_t max_routes = capacity * ranks * std::min(slots, topk);
-    const int64_t routed_bytes = 3 * kMiB + max_routes * (4 * std::max(k, width) + 8) +
+    // A packed routed token occupies two projection rows. Reserve both
+    // before placing the independent INT8 shared accumulator.
+    const int64_t bytes_per_channel = packed ? 6 : 4;
+    const int64_t routed_bytes = 3 * kMiB + max_routes * (bytes_per_channel * std::max(k, width) + 8) +
                                  indexed_workspace(capacity, topk, ranks, slots);
     auto table = at::zeros({capacity, kStepBytes}, at::kByte);
     for (int64_t m = 1; m <= capacity; ++m) {
@@ -111,15 +114,17 @@ std::tuple<at::Tensor, at::Tensor> run(
     TORCH_CHECK(tiling.dim() == 2 && x.size(0) <= tiling.size(0) && tiling.size(1) == kStepBytes);
     TORCH_CHECK(tiling.size(0) <= kMaxTokens && cores >= 8 && cores <= 32 && min_tokens > 0);
     // Routed weights/scales plus four shared rows. W4A8 adds two
-    // routed FP32 compensation rows and executes shared experts separately.
+    // routed FP32 compensation rows before the shared INT8 descriptors.
     const bool packed = descriptors.nbytes() == 10 * kListBytes;
     // The serial solver owns one AIV. The remaining lanes must hold their
     // active top-k shards in a 1024-entry UB tile and 64 KiB mapped-ID area.
     TORCH_CHECK(packed || tiling.size(0) <= 1024);
     TORCH_CHECK(((x.size(0) + cores * 2 - 2) / (cores * 2 - 1)) * ids.size(1) <= 1024);
     TORCH_CHECK(ids.nbytes() <= 65536);
-    TORCH_CHECK((packed ? shared_count == 0 : descriptors.nbytes() == 8 * kListBytes) &&
-                slots > 1 && (slots + 1) * 8 <= kListBytes);
+    TORCH_CHECK((packed || descriptors.nbytes() == 8 * kListBytes) && slots > 1 && (slots + 1) * 8 <= kListBytes);
+#ifndef VLLM_ASCEND_EPLB_MIXED_SHARED
+    TORCH_CHECK(!packed || !shared_count, "Mixed shared experts require the verified A3 MegaMoE schedule");
+#endif
     TORCH_CHECK((tags.numel() == 8 || tags.numel() == 16) && (slots - 1) * tags.numel() <= kMaxLogical);
     const int64_t capacity = tiling.size(0) * tags.numel() * std::min(slots, ids.size(1));
     TORCH_CHECK(shared_count >= 0 && shared_count <= MEGA_MOE_A3_MAX_SHARED_EXPERT_NUM);
@@ -171,6 +176,7 @@ std::tuple<at::Tensor, at::Tensor> run(
                          x.size(1) % 256 == 0 && !MegaMoeConfig::SupportsBatchedDispatch(
                              MegaMoeConfig::Platform::A3, x.size(1), width, slots * tags.numel(),
                              ids.size(1), tags.numel(), true);
+    const uint32_t variant = packed ? (shared_count ? 3U : 2U) : static_cast<uint32_t>(indexed);
     auto submit = [=]() -> int {
         // Only the ordered PTA callback may borrow the captured stream
         // without draining the producer queue. The worker's current stream
@@ -178,7 +184,7 @@ std::tuple<at::Tensor, at::Tensor> run(
         const aclrtStream stream = current.stream(false);
         launch_realtime_eplb_mega_moe(cores, stream, context_ptr, x_ptr, ids_ptr, weights_ptr, lists_ptr,
                                       mask_ptr, out_ptr, tokens_ptr, workspace_ptr, tiling_ptr, prefill_ptr,
-                                      tags_ptr, min_tokens, epoch, offset, slices, packed ? 2U : static_cast<uint32_t>(indexed));
+                                      tags_ptr, min_tokens, epoch, offset, slices, variant);
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("realtime_eplb_mega_moe", submit);
@@ -198,7 +204,7 @@ std::tuple<at::Tensor, at::Tensor> run(
 TORCH_LIBRARY_FRAGMENT(_C_ascend, m)
 {
     m.def("realtime_eplb_mega_tilings(int capacity, int k, int width, int ranks, int slots, int topk, int cores, "
-          "int shared_count, int shared_width, float? clamp) "
+          "int shared_count, int shared_width, float? clamp, bool packed=False) "
           "-> Tensor", &make_tilings);
     m.def("npu_realtime_eplb_mega_moe(Tensor context, Tensor x, Tensor ids, Tensor weights, Tensor descriptors, "
           "Tensor? mask, Tensor(a!) workspace, Tensor tiling, Tensor? prefill, Tensor(b!) tags, int min_tokens, "

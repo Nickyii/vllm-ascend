@@ -34,8 +34,6 @@ class MegaMoeLayout:
         if self.hidden % 512 or self.width % 512 or not 0 < self.hidden <= 16384 or not 0 < self.width <= 32768:
             raise ValueError("Realtime MegaMoE requires aligned projection sizes")
 
-        if self.packed_int4 and self.shared_count:
-            raise ValueError("A3 realtime W4A8 requires separate shared experts")
         if self.activation_clamp is not None and not 0 <= self.activation_clamp <= torch.finfo(torch.float32).max:
             raise ValueError("SwiGLU activation clamp must be a nonnegative finite float")
         if not 0 <= self.shared_count <= 2 or (self.shared_count == 0) != (self.shared_width == 0):
@@ -167,6 +165,7 @@ class MegaMoeExecution:
                 layout.shared_count,
                 layout.shared_width,
                 layout.activation_clamp,
+                layout.packed_int4,
             ).to(self.device)
         if self.workspace is None or self.workspace.numel() < layout.workspace_bytes:
             self.workspace = torch.empty(layout.workspace_bytes, device=self.device, dtype=torch.uint8)

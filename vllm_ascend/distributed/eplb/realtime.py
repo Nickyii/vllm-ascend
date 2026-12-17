@@ -361,7 +361,11 @@ class RealtimeEplb:
             )
             self.mega = MegaMoeExecution(layout, len(self.resident), self.min_tokens, self.device)
             logger.info(
-                "Realtime MegaMoE mixed kernel rank=%d layout=%s window=%d", self.rank, layout, sym.ccl_buffer_size
+                "Realtime MegaMoE mixed kernel rank=%d layout=%s window=%d shared_experts=%d",
+                self.rank,
+                layout,
+                sym.ccl_buffer_size,
+                len(shared["shared_l1_weights"]) if shared else 0,
             )
         return self.mega.run(index, sym, x, ids, weights, mask, self.active_rows, views, shared, activation)
 
