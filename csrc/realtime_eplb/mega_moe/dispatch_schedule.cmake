@@ -412,7 +412,7 @@ endif()
 string(REPLACE "    bool splitSpare_{false};" [=[    bool splitSpare_{false};
     uint32_t combineFences_{0};
 
-    CATLASS_DEVICE uint32_t CombineSpan(Params const& p, uint32_t loops, uint32_t cubes)
+    CATLASS_DEVICE uint32_t CombineSpan(Params const& p, uint32_t loops, uint32_t cubes, uint32_t group)
     {
         // Flag 9 and above belong to activation and shared experts.
         // Empty groups retain their native single completion.
@@ -420,11 +420,20 @@ string(REPLACE "    bool splitSpare_{false};" [=[    bool splitSpare_{false};
         uint32_t parts = 1;
         if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch &&
                       !DedupOn_ && !MASK_ROUTING) {
-            if (p.balanceActivation && loops >= 8 * cubes) {
-                if (p.expertPerRank * 4 <= available) {
-                    parts = 4;
-                } else if (p.expertPerRank * 2 <= available) {
-                    parts = 2;
+            if (p.balanceActivation && loops >= 4 * cubes) {
+                // Keep one notification for each later group. More costly
+                // projections get finer-grained signals, up to 16 ranges.
+                const uint32_t reserved = p.expertPerRank - group - 1;
+                const uint32_t budget = available - reserved - combineFences_;
+                const uint32_t target = loops / (2 * cubes);
+                parts = target > 16 ? 16 : target;
+                // Rounding the span up must leave at least one tile
+                // per core in the last range, including small core counts.
+                if (parts > cubes) {
+                    parts = cubes;
+                }
+                if (parts > budget) {
+                    parts = budget;
                 }
             }
         }
@@ -441,7 +450,7 @@ string(REPLACE [=[        for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLo
     [=[        // Batched decode skips empty experts. Keep its original absolute
         // expert index so the consumers can still drain every flag.
         uint32_t nextFence = BatchedDispatch ? groupIdx : combineFences_;
-        const uint32_t span = CombineSpan(params, coreLoops, coreNum);
+        const uint32_t span = CombineSpan(params, coreLoops, coreNum, groupIdx);
         uint32_t end = span;
         for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
             if (loopIdx + coreNum >= end || loopIdx + coreNum >= coreLoops) {
@@ -465,7 +474,7 @@ string(REPLACE [=[            for (uint32_t loopIdx = startLoopIdx; loopIdx < co
 
                 WriteCombineTile]=]
     [=[            uint32_t waitUntil = combineFences_;
-            const uint32_t span = CombineSpan(params, coreLoops, aicCoreNum);
+            const uint32_t span = CombineSpan(params, coreLoops, aicCoreNum, groupIdx);
             uint32_t end = span;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicCoreNum) {
                 if (loopIdx >= end) {
