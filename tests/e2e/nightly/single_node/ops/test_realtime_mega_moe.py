@@ -187,9 +187,11 @@ def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, pro
 
 
 def main():
+    """Check the native result, then validate routing, quotas and the resident row on all peers."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--ablate", action="store_true")
     parser.add_argument("--profile-dir")
+    parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
@@ -221,7 +223,7 @@ def main():
     if rank == 0:
         print("ready", impl.cores, layout, flush=True)
     masters = layout.slots - 1
-    for case, m, hot, prefill in (
+    cases = [
         ("primary", 33, 0, False),
         ("cold", 512, 0, True),
         ("hit", 512, 0, True),
@@ -233,11 +235,24 @@ def main():
         ("light", 1024, -2, True),
         ("multi", 1024, -6, True),
         ("heavy", 1024, -12, True),
-        ("clamped", 512, 0, True),
-        ("shared", 512, 0, True),
-        ("shared_independent", 512, masters, True),
-        ("shared_pair", 512, 0, True),
-    ):
+    ]
+    if args.batch_sweep:
+        # Keep the same logical layer, skew generator and weights for the
+        # small and large local batches. Layer zero owns the routed views.
+        cases.extend(
+            (f"sweep_{label}_{rows}", rows, bias, True)
+            for label, bias in (("light", -2), ("multi", -6))
+            for rows in (256, 768, 1024)
+        )
+    cases.extend(
+        [
+            ("clamped", 512, 0, True),
+            ("shared", 512, 0, True),
+            ("shared_independent", 512, masters, True),
+            ("shared_pair", 512, 0, True),
+        ]
+    )
+    for case, m, hot, prefill in cases:
         # A physical layer owns its own spare. Do not alias rows in this test.
         if case == "clamped" or case.startswith("shared"):
             views = make_views(layout, rank, device)
@@ -328,7 +343,7 @@ def main():
         }
         if prefill:
             checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank)
-        if case in {"hit", "even", "light", "multi", "heavy"}:
+        if case in {"hit", "even", "light", "multi", "heavy"} or case.startswith("sweep_"):
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
         if args.ablate and case in {"hit", "light", "multi", "heavy"}:
             checks["pipeline_us"] = compare_schedules(
@@ -357,7 +372,8 @@ def main():
                 assert results[target]["resident_sha256"] == results[expert // masters]["source_sha256"][expert]
         assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
         expect_replica = prefill and case not in {"even", "under_minimum"}
-        assert (sum(r["routes"] for r in results) > 0) == expect_replica
+        if not case.startswith("sweep_"):
+            assert (sum(r["routes"] for r in results) > 0) == expect_replica
     dist.barrier()
     if rank == 0:
         print("EP_PROBE_OK", flush=True)

@@ -36,12 +36,27 @@ It runs the installed A3 MegaMoE dispatch, both expert projections, activation a
 combine in that same launch. The selection of logical experts and their scores is
 unchanged.
 
-Each rank reserves one spare per MoE layer. An owner stripes outgoing W8A8
-weights and scales across vector cores. A receiver waits for its incoming writes
-and copies the row from the peer window into its local spare. A matching tag
-lets the same layer reuse the row in a later step. Decode rows go to primary
-experts. Padding does not contribute to prefill load. The plan stays on the
-device and the fused backend does not start an HIXL transfer worker.
+Each rank reserves one spare per MoE layer. A matching resident tag lets the
+same layer reuse its weights and scales on a later step. Decode rows go to
+primary experts. Padding does not contribute to prefill load. The plan stays on
+the device and the fused backend does not start an HIXL transfer worker.
+
+On a verified A3 single-round, non-batched dispatch loop, the first EP vector
+cores pull tokens from the source ranks. After dispatch releases the first
+primary group to GMM1, the remaining vector cores stripe the two weight matrices
+and their scales across the next four groups. They write to the target rank's
+peer window. The sender publishes the transfer epoch after the last stripe
+passes the dispatch barrier. Only the receiving spare group waits for that epoch.
+It copies the row into the local spare before dispatch releases that group to
+GMM1. The kernel uses the existing AIV barriers and AIV-to-AIC readiness flags.
+It does not launch a second stream or synchronize the host for each layer.
+
+The build checks the installed template digests and generates private headers
+in the build directory. It leaves the system CANN installation unchanged.
+Other compatible template revisions, batched or multi-round dispatch, fewer
+than five primary experts per rank, and layouts with fewer than twice as many
+vector cores as ranks use the early-transfer schedule. The serialized schedule
+also provides the control for the device test.
 
 Build vLLM Ascend against an A3 CANN installation that includes the arch22
 MegaMoE and Catlass headers. The build creates `realtime_eplb_mega_ops` alongside
@@ -61,14 +76,20 @@ vllm serve "$MODEL" \
 
 The communicator value satisfies the EPLB configuration contract. With
 `enable_fused_mc2=2`, the fused operator moves replicas via the MegaMoE peer
-window. Set it to `0` for standalone realtime EPLB. To use native MegaMoE,
-disable EPLB and remove both EPLB configuration sections.
+window and the shared expert runs separately. Set `enable_fused_mc2=3` to
+request native shared-expert fusion. The existing native checks still require
+full local shared weights, matching activations and no separate output gate.
+Set it to `0` for standalone realtime EPLB. To use native MegaMoE, disable
+EPLB and remove both EPLB configuration sections.
 
 The fused implementation requires eager execution, identical ordered TP, EP
 and MC2 groups, linear placement, BF16 activations, routed W8A8 NZ weights,
-packed INT64 scales and standard SwiGLU. The layout accepts EP8 or EP16, up to
-256 logical experts, top-k up to 8 and at most 1024 rows per rank. The hidden
-size and combined gate/up width must be multiples of 512. The numerical test
+packed INT64 scales and SwiGLU with an optional nonnegative activation clamp.
+The native local path accepts up to two W8A8 shared experts with their own
+projection width. They do not consume a routing slot or enter the placement
+histogram. The layout accepts EP8 or EP16, up to 256 logical experts, top-k
+up to 8 and at most 1024 rows per rank. The hidden size and combined gate/up
+widths must be multiples of 512. The numerical test
 below exercises EP16. Check available KV cache capacity after allocating spare
 rows and workspace.
 
@@ -77,10 +98,20 @@ torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_meg
 ```
 
 The check compares valid outputs with native MegaMoE and validates the physical
-assignments against standalone Solve. It exercises uniform loads, single and
-multiple hot owners, resident hits, replacements and padding. Layer timings are
-diagnostic. Measure the target serving workload separately because cold transfers
-can exceed the saved compute time when skew is small.
+assignments against standalone Solve. It checks the complete resident weights
+and scales against the owner. Cases cover uniform and skewed loads, cache hits,
+replacement, mixed prefill and decode, padding, activation clamping and shared
+experts. Use the same command with `--ablate` to compare early transfers with
+one, two and four transfer stripes. Each variant starts with a cleared spare
+for the numerical check. Timed samples alternate forced misses with resident
+hits. Add `--profile-dir /tmp/realtime-mega-profile` for a separate rank-zero
+trace. To change the layout, pass `--shape EXPERTS HIDDEN GATE_UP_WIDTH`.
+Use `--batch-sweep` to compare 256, 768 and 1024 rows per rank with two
+synthetic load distributions. Its primary-only control retains the spare
+and skips placement in the same kernel.
+
+Measure the target serving workload separately. Cold transfers and placement
+can outweigh the compute savings when expert work is small or evenly spread.
 
 ### Constraints and Limitations
 
