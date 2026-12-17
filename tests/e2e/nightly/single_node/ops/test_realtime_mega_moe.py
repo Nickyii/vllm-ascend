@@ -3,6 +3,7 @@
 """Numerical EP test. Run with torchrun on one A3 supernode, one process per device."""
 
 import argparse
+import hashlib
 import json
 import os
 from contextlib import nullcontext
@@ -30,6 +31,15 @@ def make_views(shape, rank, device):
         raw[-1].zero_()
         parts.append(list(raw.view(torch.int32).long().to(device).unbind(0)))
     return tuple(parts)
+
+
+def row_digest(views, index):
+    # Compare the complete two INT8 projections and both packed scale arrays.
+    # The diagnostic runs outside all timing and profiling intervals.
+    digest = hashlib.sha256()
+    for column in views:
+        digest.update(column[index].cpu().contiguous().numpy())
+    return digest.hexdigest()
 
 
 def logical_ids(m, rank, layout, hot):
@@ -111,11 +121,21 @@ def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, pro
     previous = impl.transfer_slices
     runs = []
     reference = None
+    expected_digest = None
     for slices in options:
         impl.transfer_slices = slices
+        # A tag reset alone leaves valid bytes for the next schedule.
+        for column in views:
+            column[-1].zero_()
         impl.tags[0].fill_(-1)
         y, counts = impl.run(0, sym, x, ids, scores, mask, active, views)
         actual = (y.cpu(), counts.cpu(), impl.tags[0].cpu())
+        if actual[2][rank] >= 0:
+            digest = row_digest(views, -1)
+            if reference is None:
+                expected_digest = digest
+            else:
+                assert digest == expected_digest
         if reference is None:
             reference = actual
         else:
@@ -195,7 +215,7 @@ def main():
     )
     if rank == 0:
         print("context", sym.ccl_buffer_size, sym.context.shape, sym.context.dtype, flush=True)
-    impl = MegaMoeExecution(layout, 4, 1024, device)
+    impl = MegaMoeExecution(layout, 5, 1024, device)
     torch.ops.load_library(str(Path(runtime_module.__file__).resolve().parents[2] / "librealtime_eplb_ops.so"))
     views = make_views(layout, rank, device)
     if rank == 0:
@@ -216,9 +236,10 @@ def main():
         ("clamped", 512, 0, True),
         ("shared", 512, 0, True),
         ("shared_independent", 512, masters, True),
+        ("shared_pair", 512, 0, True),
     ):
         # A physical layer owns its own spare. Do not alias rows in this test.
-        if case in {"clamped", "shared", "shared_independent"}:
+        if case == "clamped" or case.startswith("shared"):
             views = make_views(layout, rank, device)
         gen = torch.Generator().manual_seed(100 + rank)
         x = torch.randn((m, layout.hidden), generator=gen).bfloat16().to(device)
@@ -239,16 +260,16 @@ def main():
             index = 1
             activation = {"activation_clamp": 0.5}
         if case.startswith("shared"):
-            index = 2 if case == "shared" else 3
-            shape = replace(
-                layout, width=layout.width if index == 2 else (1024 if layout.width != 1024 else 2048), slots=2
-            )
+            index = {"shared": 2, "shared_independent": 3, "shared_pair": 4}[case]
+            count = 2 if case == "shared_pair" else 1
+            width = 1024 if layout.width != 1024 else 2048
+            shape = replace(layout, width=width if case == "shared_independent" else layout.width, slots=count + 1)
             local = make_views(shape, rank + world, device)
             shared = dict(
-                shared_l1_weights=local[0][:1],
-                shared_l2_weights=local[1][:1],
-                shared_l1_weights_sf=local[2][:1],
-                shared_l2_weights_sf=local[3][:1],
+                shared_l1_weights=local[0][:count],
+                shared_l2_weights=local[1][:count],
+                shared_l1_weights_sf=local[2][:count],
+                shared_l2_weights_sf=local[3][:count],
                 shared_weight1_type=258,
                 shared_weight2_type=258,
                 shared_expert_quant_out_dtype=258,
@@ -294,6 +315,10 @@ def main():
             "count_errors": int((tokens.cpu() != expected).sum()),
             "routes": int((slots == masters).sum()),
             "tags": tags.tolist(),
+            "resident_sha256": row_digest(views, -1) if tags[rank] >= 0 else None,
+            "source_sha256": {
+                e: row_digest(views, e % masters) for e in set(tags.tolist()) if e >= 0 and e // masters == rank
+            },
             "nonfinite": int((~torch.isfinite(err)).sum()),
             "max_abs": err.max().item(),
             "mean_abs": err.mean().item(),
@@ -327,6 +352,9 @@ def main():
         assert all(r["max_abs"] <= 0.01 * max(0.1, r["output_max"]) for r in results)
         assert all(r.get("quota_errors", 0) == 0 for r in results)
         assert all(r["tags"] == results[0]["tags"] for r in results)
+        for target, expert in enumerate(results[0]["tags"]):
+            if expert >= 0:
+                assert results[target]["resident_sha256"] == results[expert // masters]["source_sha256"][expert]
         assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
         expect_replica = prefill and case not in {"even", "under_minimum"}
         assert (sum(r["routes"] for r in results) > 0) == expect_replica
