@@ -46,13 +46,16 @@ __aicore__ inline void RunRealtimeMegaMoe(
         plan.Init(context, ids, prefill, descriptors, workspace, tags, info.common, minTokens, epoch, offset);
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
         plan.primaryLayout = !Indexed;
-        if (!Packed && prefill != nullptr && !info.common.useBatchedDispatch && plan.masters >= 4 &&
+        if (prefill != nullptr && !info.common.useBatchedDispatch && plan.masters >= 4 &&
             plan.lanes >= 2 * plan.ranks && info.common.recvRoundsMax == 1) {
             plan.slices = slices < plan.masters ? slices : 0;
         }
 #endif
 #ifdef VLLM_ASCEND_EPLB_PERMUTE_HOOK
-        if (!Indexed && !Packed && plan.experts <= 256 && prefill != nullptr && info.common.recvRoundsMax == 1) {
+        // The permute table has one aligned physical histogram per non-solver AIV.
+        // Budget the wider, spare-inclusive layout before Solve picks the stride.
+        const uint32_t tableBytes = (plan.lanes - 1) * (plan.experts + plan.ranks) * sizeof(int32_t);
+        if (!Indexed && prefill != nullptr && info.common.recvRoundsMax == 1 && tableBytes <= 128 * 1024) {
             plan.xMask = mask;
             // Within the reserved first MiB, disjoint from route ids,
             // partial histograms, compact plan and native scratch.

@@ -50,22 +50,25 @@ affected assignments before starting dispatch.
 The verified A3 W8A8 backend chooses an indexed dispatch path for non-batched
 calls with at least 128 rows and at most 4096 top-k entries per rank. It
 reserves the native bitmap and inverse maps separately from replica staging.
-For ordinary single-chunk W8A8 dispatch with at most 256 logical experts,
-the mapping cores pass corrected physical counts to the permute stage. If no replica receives work, the dispatch and
-GMM stages use the primary stride. A device flag hands this decision to the
-matrix cores. Resident weights stay available for the next step.
+For ordinary single-chunk W8A8 and W4A8 dispatch, the mapping cores pass
+corrected physical counts to permute when the table fits in 128 KiB of UB.
+Each non-solver AIV contributes one row of INT32 counts, including spare
+slots. If no replica receives work, dispatch and GMM use the primary stride.
+A device flag hands this decision to the matrix cores. Resident weights
+stay available for the next step.
 
-On a verified W8A8 single-round, non-batched A3 dispatch loop, the first EP vector
-cores pull tokens from the source ranks. After dispatch releases the first
-primary group to GMM1, the remaining vector cores stripe the two weight matrices
-and their scales across the next four groups. They write to the target rank's
-peer window. The sender publishes the transfer epoch after the last stripe
-passes the dispatch barrier. Only the receiving spare group waits for that epoch.
+In the verified single-round, non-batched A3 dispatch loop, the first EP
+vector cores pull tokens from the source ranks. After dispatch releases the
+first primary group to GMM1, the remaining vector cores stripe both weight
+matrices, their scales and any compensation vectors across the next four
+groups. They write directly to the target rank's peer window. The sender
+publishes the transfer epoch after the last stripe passes the dispatch
+barrier. Only the receiving spare group waits for that epoch.
 It copies the row into the local spare before dispatch releases that group to
 GMM1. The kernel uses the existing AIV barriers and AIV-to-AIC readiness flags.
 It does not launch a second stream or synchronize the host for each layer.
 
-When replicas are active on the ordinary path, both core types already
+When replicas are active on the ordinary W8A8 path, both core types already
 have the same per-expert receive counts. A rank can start its first activation
 pass once the leading experts account for the native target fraction of rows.
 The first pass never starts later in the expert list than the native group
@@ -114,8 +117,10 @@ with no local prefill contributes a zero mask so that all EP ranks participate
 in the same placement barriers and apply the global token threshold.
 
 Routed weights use NZ storage with packed INT64 scales. W4A8 additionally
-requires the two FP32 compensation vectors. The kernel transfers all six
-views before dispatch and uses the standard A3 W4A8 dispatch and epilogue.
+requires two FP32 compensation vectors. The six views share one completion
+epoch. INT4 preprocessing owns its events within the token-pulling cores,
+so the transfer cores skip the INT8 dispatch ping-pong handshake. W4A8
+retains the native precision-compensation epilogue.
 Shared experts run separately in this configuration. The W8A8 operator also
 supports up to two local W8A8 shared experts with their own projection width.
 They do not consume a routing slot or enter the placement histogram.

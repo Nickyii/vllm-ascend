@@ -247,7 +247,7 @@ def main():
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
     args = parser.parse_args()
-    if args.packed_int4 and (args.native_controls or args.ablate):
+    if args.packed_int4 and args.native_controls:
         parser.error("W4A8 requires the non-indexed, separate shared expert controls")
     if args.repetitions < 1:
         parser.error("--repetitions must be positive")

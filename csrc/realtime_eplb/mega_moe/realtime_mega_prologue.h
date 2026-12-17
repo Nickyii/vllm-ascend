@@ -496,9 +496,9 @@ struct Prologue {
         SyncAll<true>();
     }
 
-    // These hooks run only in the audited single-round INT8 receive
-    // loop. Drain and restore its two ping-pong credits before borrowing
-    // the lower 64 KiB of UB. The route tables at the UB tail stay live.
+    // Only non-token lanes borrow the low 64 KiB of UB. INT8 dispatch
+    // owns two ping-pong credits across groups. INT4 preprocessing owns
+    // its events inside the token lanes, so no credits exist here.
     __aicore__ inline void Transfer(uint32_t group)
     {
         if (lane < ranks) {
@@ -509,8 +509,10 @@ struct Prologue {
         if (!push && !pull) {
             return;
         }
-        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        if (!packed) {
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
         if (push) {
             CopyExpert(sendExpert, sendTarget, true, stripeId + (group - 1) * stripeSize, stripeSize * slices);
         } else {
@@ -519,8 +521,10 @@ struct Prologue {
             CopyExpert(masters, rank, false, lane - ranks, lanes - ranks);
         }
         PipeBarrier<PIPE_ALL>();
-        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        if (!packed) {
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
     }
 
     __aicore__ inline void Publish(uint32_t group)

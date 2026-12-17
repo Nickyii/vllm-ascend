@@ -10,8 +10,8 @@ void LoadRealtimeCounts(AscendC::GlobalTensor<int32_t> const& mapped,
     const uint32_t width = params_.alignedNumExperts;
     const uint32_t shards = coreNum - 1;
     const uint32_t before = coreIdx == 0 ? 0 : coreIdx - 1;
-    // Maximum scratch is 63 * 272 words on A3. Leave the low UB to
-    // topkIds and the count vectors, and the tail to native route caches.
+    // The caller caps this table at 128 KiB. Reserve the low 32 KiB
+    // for topkIds and count vectors and the high 32 KiB for route caches.
     auto table = AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECCALC, 32768, shards * width);
     AscendC::GlobalTensor<int32_t> bins;
     bins.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params_.eplbCounts));
