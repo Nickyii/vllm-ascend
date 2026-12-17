@@ -26,12 +26,13 @@ constexpr uint32_t kColTile = 256;
 // A3 DataCopyPad blockCount: stay well under the ~32-row cap seen on 3510.
 constexpr uint32_t kRankBatch = 16;
 
-// The fused A3 backend uses at most 256 logical experts, 16 ranks and
+// The fused A3 backend uses at most 512 logical experts, 16 ranks and
 // 8192 routes per source. A logical expert maps to one offset, followed
 // by (exclusive local end, physical id) pairs packed into 32-bit words.
 constexpr uint32_t kFusedIdBits = 16;
 constexpr int32_t kFusedIdMask = (1 << kFusedIdBits) - 1;
-static_assert(kColTile + 2 * kMaxRanks <= kMaxExperts);
+static_assert(512 + 2 * 16 <= kMaxExperts);
+static_assert(512 * 16 <= kColTile * kMaxRanks);
 // First sparse-allocation specialization: the complete production input tile
 // remains in colTileBuf_ until DecomposeLocal. Other shapes retain the old path.
 constexpr uint32_t kSparseAllocationRanks = 16;
@@ -848,10 +849,13 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         }
-        for (uint32_t e0 = 0; e0 < numExperts_; e0 += kColTile) {
+        // Fused reduction keeps every source row in one UB tile. Its
+        // stride must match CopyLoadsTile(0, numExperts_) even above 256.
+        const uint32_t tileWidth = Fused ? numExperts_ : kColTile;
+        for (uint32_t e0 = 0; e0 < numExperts_; e0 += tileWidth) {
             uint32_t tileN = numExperts_ - e0;
-            if (tileN > kColTile) {
-                tileN = kColTile;
+            if (tileN > tileWidth) {
+                tileN = tileWidth;
             }
             const uint32_t rowStride = (tileN + kCopyAlignElements - 1) / kCopyAlignElements * kCopyAlignElements;
             if (!sparseAllocation) {

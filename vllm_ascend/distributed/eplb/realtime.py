@@ -87,10 +87,17 @@ class RealtimeEplb:
         if self.fused:
             from vllm_ascend.distributed.parallel_state import get_mc2_group
 
-            if not is_mega_moe_supported() or not self.one_source_group or group.ranks != get_mc2_group().ranks:
-                raise ValueError("Realtime MegaMoE requires the same ordered TP, EP, and MC2 group")
-            if any(layer.quant_type.name != "W8A8" for layer in layers):
-                raise ValueError("Realtime MegaMoE requires A3 W8A8 routed experts")
+            start = self.rank // self.tp_size * self.tp_size
+            if (
+                not is_mega_moe_supported()
+                or tuple(group.ranks) != tuple(get_mc2_group().ranks)
+                or tuple(tp.ranks) != tuple(group.ranks[start : start + self.tp_size])
+            ):
+                raise ValueError("Realtime MegaMoE requires aligned TP subgroups in the ordered EP/MC2 group")
+            formats = {layer.quant_type.name for layer in layers}
+            if len(formats) != 1 or not formats <= {"W8A8", "W4A8"}:
+                raise ValueError("Realtime MegaMoE requires a uniform A3 W8A8 or W4A8 routed expert layout")
+            self.packed_int4 = formats == {"W4A8"}
         self.counts = (
             EplbDispatchCountReuse.for_layout(self.rank, self.ranks, experts, self.slots, len(layers))
             if self.one_source_group and not self.fused
@@ -218,14 +225,20 @@ class RealtimeEplb:
             if kind.name != "FUSED_MC2":
                 raise ValueError("Realtime MegaMoE cannot fall back to a separate dispatch")
             self.active_rows = None
-            if not profile and self.has_prefill and self.mask.numel() >= self.min_tokens:
-                # Follow the MC2 split, including SP padding. All ranks make the
-                # same collective decision even if their own shard is empty.
+            # A different DP group can have prefill even during our dummy
+            # forward. Enter the same device barriers with an empty mask and
+            # leave the global minimum check to the solver in that case.
+            local = not profile and self.has_prefill
+            if not self.one_source_group or (local and self.mask.numel() >= self.min_tokens):
                 size = source_rows if is_sp else ids.shape[0]
                 key = ("mega", size, ids.shape[0])
                 if key not in self._masks:
                     start = self.tp_rank * size
-                    active = self.mask[start : start + size]
+                    active = (
+                        self.mask[start : start + size]
+                        if local
+                        else torch.zeros(ids.shape[0], device=ids.device, dtype=torch.uint8)
+                    )
                     if active.numel() < ids.shape[0]:
                         active = torch.nn.functional.pad(active, (0, ids.shape[0] - active.numel()))
                     if mask is not None:
@@ -338,7 +351,13 @@ class RealtimeEplb:
             from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeExecution, MegaMoeLayout
 
             layout = MegaMoeLayout(
-                self.ranks, self.slots, ids.shape[1], x.shape[1], views[2][0].numel(), sym.num_max_tokens_per_rank
+                self.ranks,
+                self.slots,
+                ids.shape[1],
+                x.shape[1],
+                views[2][0].numel(),
+                sym.num_max_tokens_per_rank,
+                packed_int4=self.packed_int4,
             )
             self.mega = MegaMoeExecution(layout, len(self.resident), self.min_tokens, self.device)
             logger.info(

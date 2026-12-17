@@ -73,6 +73,7 @@ struct Prologue {
     uint32_t begin, end, minTokens;
     uint64_t epoch, windowOffset;
     uint32_t slices{0}, fanout{0};
+    bool packed{false};
     bool receive{false};
     bool primaryLayout{false};
     uint32_t sendExpert, sendTarget, notifyTarget, stripeId, stripeSize;
@@ -224,6 +225,13 @@ struct Prologue {
         pipe.Destroy();
     }
 
+    // UB scratch for at most 64 AIV shards, 16 ranks and 512 logical
+    // experts. The 16 KiB prefix offset leaves room for the route tiles.
+    static constexpr uint32_t kTotals = 16384 + 64 * 512 * sizeof(int32_t);
+    static constexpr uint32_t kBins = kTotals + 16 * 512 * sizeof(int32_t);
+    static constexpr uint32_t kValid = kBins + 4096;
+    static_assert(kValid + 1024 <= 192 * 1024);
+
     // The primary location never depends on Solve. Only the experts that
     // could lend at least one full quota can need a correction afterwards.
     __aicore__ inline uint32_t PrepareRoutes()
@@ -235,9 +243,9 @@ struct Prologue {
         auto masks = Local<uint8_t>(4096, 1024);
         auto pending = Local<int32_t>(12288, 1024);
         auto prefix = Local<int32_t>(16384, lanes * experts);
-        auto totals = Local<int32_t>(102400, ranks * experts);
-        auto bins = Local<int32_t>(122880, experts + ranks);
-        auto valid = Local<uint8_t>(126976, 1024);
+        auto totals = Local<int32_t>(kTotals, ranks * experts);
+        auto bins = Local<int32_t>(kBins, experts + ranks);
+        auto valid = Local<uint8_t>(kValid, 1024);
         if (shardCounts != nullptr) {
             Duplicate(bins, 0, experts + ranks);
             if (xMask != nullptr) {
@@ -283,7 +291,7 @@ struct Prologue {
     __aicore__ inline void FinishRoutes(uint32_t size)
     {
         const uint32_t width = primaryLayout ? experts : experts + ranks;
-        auto bins = Local<int32_t>(122880, experts + ranks);
+        auto bins = Local<int32_t>(kBins, experts + ranks);
         if (end == begin) {
             if (shardCounts != nullptr && lane > 0) {
                 Duplicate(bins, 0, experts + ranks);
@@ -298,7 +306,7 @@ struct Prologue {
             auto pending = Local<int32_t>(12288, 1024);
             auto prefix = Local<int32_t>(16384, lanes * experts);
             const uint32_t words = experts + 2 * ranks;
-            auto table = Local<int32_t>(98304, words);
+            auto table = Local<int32_t>(kTotals, words);
             DataCopy(table, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), words);
             Fence<HardEvent::MTE2_S>();
             for (uint32_t i = 0; i < size; ++i) {
@@ -316,7 +324,7 @@ struct Prologue {
                         const uint32_t item = record & kFusedIdMask;
                         const uint32_t dest = entry & kFusedIdMask;
                         if (shardCounts != nullptr && j != start &&
-                            (xMask == nullptr || Local<uint8_t>(126976, 1024).GetValue(item / topK) != 0)) {
+                            (xMask == nullptr || Local<uint8_t>(kValid, 1024).GetValue(item / topK) != 0)) {
                             const uint32_t primary = routes.GetValue(item);
                             bins.SetValue(primary, bins.GetValue(primary) - 1);
                             bins.SetValue(dest, bins.GetValue(dest) + 1);
@@ -387,8 +395,11 @@ struct Prologue {
     __aicore__ inline void CopyExpert(uint32_t index, uint32_t peer, bool push, uint32_t worker, uint32_t group)
     {
         GM_ADDR slot = Window(peer) + kPhaseBytes;
-        uint32_t sizes[4] = {hidden * width, hidden * (width / 2), width * 8, hidden * 8};
-        for (uint32_t i = 0; i < 4; ++i) {
+        // Each packed byte holds two INT4 values. The two FP32 bias
+        // vectors must become visible with the weights and INT64 scales.
+        const uint32_t first = packed ? hidden * width / 2 : hidden * width;
+        uint32_t sizes[6] = {first, first / 2, width * 8, hidden * 8, width * 4, hidden * 4};
+        for (uint32_t i = 0; i < (packed ? 6U : 4U); ++i) {
             GM_ADDR row = GetTensorAddr<uint8_t>(index, descriptors + i * kDescriptorBytes);
             CopyRow(push ? row : slot, push ? slot : row, sizes[i], worker, group);
             slot += sizes[i];

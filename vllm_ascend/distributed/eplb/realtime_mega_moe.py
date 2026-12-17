@@ -23,15 +23,18 @@ class MegaMoeLayout:
     shared_count: int = 0
     shared_width: int = 0
     activation_clamp: float | None = None
+    packed_int4: bool = False
 
     def __post_init__(self):
-        if self.ranks not in (8, 16) or self.slots < 2 or self.ranks * (self.slots - 1) > 256:
-            raise ValueError("A3 realtime MegaMoE supports EP8/16 and up to 256 logical experts")
+        if self.ranks not in (8, 16) or not 2 <= self.slots <= 63 or self.ranks * (self.slots - 1) > 512:
+            raise ValueError("A3 realtime MegaMoE supports EP8/16 and up to 512 logical experts")
         if not 1 <= self.topk <= min(8, self.ranks * (self.slots - 1)) or not 1 <= self.capacity <= 1024:
             raise ValueError("A3 realtime MegaMoE requires top-k <= 8 and at most 1024 rows per rank")
         if self.hidden % 512 or self.width % 512 or not 0 < self.hidden <= 16384 or not 0 < self.width <= 32768:
-            raise ValueError("Realtime MegaMoE requires aligned W8A8 projection sizes")
+            raise ValueError("Realtime MegaMoE requires aligned projection sizes")
 
+        if self.packed_int4 and self.shared_count:
+            raise ValueError("A3 realtime W4A8 requires separate shared experts")
         if self.activation_clamp is not None and not 0 <= self.activation_clamp <= torch.finfo(torch.float32).max:
             raise ValueError("SwiGLU activation clamp must be a nonnegative finite float")
         if not 0 <= self.shared_count <= 2 or (self.shared_count == 0) != (self.shared_width == 0):
@@ -49,7 +52,11 @@ class MegaMoeLayout:
         # Mask routing adds an inverse map and per-source expanded indices.
         stride = (min(self.capacity * self.topk, _INDEXED_MAX_ROUTES) + 127) // 128 * 128
         indexed = 3 * 512 + 4 * (max_routes + stride * self.ranks * self.slots)
-        routed = align(4 * _MIB + max_routes * (4 * max(self.hidden, self.width) + 8) + indexed)
+        # A3 splits each W4A8 activation row into two INT4 rows. Reserve
+        # the second FP16 accumulator before the input and barrier regions.
+        bytes_per_channel = 6 if self.packed_int4 else 4
+        row_bytes = bytes_per_channel * max(self.hidden, self.width) + 8
+        routed = align(4 * _MIB + max_routes * row_bytes + indexed)
         if not self.shared_count:
             return routed
         # A3 INT8 pair reuses the larger accumulator for GMM1 and GMM2.
@@ -70,6 +77,8 @@ class MegaMoeLayout:
     @property
     def view_sizes(self):
         h, w = self.hidden, self.width
+        if self.packed_int4:
+            return h * w // 2, h * w // 4, w * 8, h * 8, w * 4, h * 4
         return h * w, h * (w // 2), w * 8, h * 8
 
     @property
@@ -84,7 +93,7 @@ class MegaMoeLayout:
         for index, (group, size) in enumerate(zip(views, sizes, strict=True)):
             if len(group) != slots:
                 raise ValueError("Expected one tensor per physical expert, including the spare")
-            dtype = torch.int8 if index < 2 else torch.int64
+            dtype = (torch.int8, torch.int8, torch.int64, torch.int64, torch.float32, torch.float32)[index]
             addresses = []
             for tensor in group:
                 if tensor.dtype != dtype or tensor.nbytes != size or not tensor.is_contiguous():

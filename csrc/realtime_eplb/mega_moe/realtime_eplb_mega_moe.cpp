@@ -24,32 +24,35 @@ __aicore__ inline T LoadRealtimeTiling(GM_ADDR address)
 #undef GET_TILING_DATA_WITH_STRUCT
 #include "realtime_mega_prologue.h"
 
-template <bool Indexed>
+template <bool Indexed, bool Packed = false>
 __aicore__ inline void RunRealtimeMegaMoe(
     GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
     GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
     GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
 {
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
-    // The indexed path is only instantiated against the audited A3 ABI.
-    using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, int8_t, bfloat16_t, false, false, true, false,
-                                       false, int8_t, true, false, Indexed, Indexed>;
+    // W4A8 uses the native A3 precision-compensation epilogue.
+    using Weight = std::conditional_t<Packed, AscendC::int4b_t, int8_t>;
+    using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, Weight, bfloat16_t, false, false, true, false,
+                                       false, Weight, true, false, Indexed, Indexed>;
 #else
-    using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, int8_t, bfloat16_t, false, false, true, false>;
+    using Weight = std::conditional_t<Packed, AscendC::int4b_t, int8_t>;
+    using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, Weight, bfloat16_t, false, false, true, false>;
 #endif
     vllm_ascend::mega::Prologue plan;
     if ASCEND_IS_AIV {
+        plan.packed = Packed;
         auto info = LoadRealtimeTiling<MegaMoeTilingDataQuant>(tiling);
         plan.Init(context, ids, prefill, descriptors, workspace, tags, info.common, minTokens, epoch, offset);
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
         plan.primaryLayout = !Indexed;
-        if (prefill != nullptr && !info.common.useBatchedDispatch && plan.masters >= 4 &&
+        if (!Packed && prefill != nullptr && !info.common.useBatchedDispatch && plan.masters >= 4 &&
             plan.lanes >= 2 * plan.ranks && info.common.recvRoundsMax == 1) {
             plan.slices = slices < plan.masters ? slices : 0;
         }
 #endif
 #ifdef VLLM_ASCEND_EPLB_PERMUTE_HOOK
-        if (!Indexed && prefill != nullptr && info.common.recvRoundsMax == 1) {
+        if (!Indexed && !Packed && plan.experts <= 256 && prefill != nullptr && info.common.recvRoundsMax == 1) {
             plan.xMask = mask;
             // Within the reserved first MiB, disjoint from route ids,
             // partial histograms, compact plan and native scratch.
@@ -104,17 +107,19 @@ __aicore__ inline void RunRealtimeMegaMoe(
     constexpr uint32_t stride = vllm_ascend::mega::kDescriptorBytes;
     // Only the routed lists participate in placement. MegaMoE schedules
     // shared experts locally and combines their result using its own epilogue.
-    GM_ADDR shared = descriptors + 4 * stride;
+    GM_ADDR bias1 = Packed ? descriptors + 4 * stride : nullptr;
+    GM_ADDR bias2 = Packed ? descriptors + 5 * stride : nullptr;
+    GM_ADDR shared = descriptors + (Packed ? 6 : 4) * stride;
     op.Init(context, x, primaryLayout ? ids : workspace, weights, descriptors, descriptors + stride,
             descriptors + 2 * stride,
-            descriptors + 3 * stride, nullptr, nullptr, mask, nullptr, shared, shared + stride,
+            descriptors + 3 * stride, bias1, bias2, mask, nullptr, shared, shared + stride,
             shared + 2 * stride, shared + 3 * stride, nullptr, nullptr, nullptr, out, tokens,
             workspace + vllm_ascend::mega::kPhaseBytes, tiling);
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
     if (primaryLayout) {
         op.UsePrimaryLayout();
     }
-    op.balanceActivation = !Indexed && prefill != nullptr && !primaryLayout;
+    op.balanceActivation = !Packed && !Indexed && prefill != nullptr && !primaryLayout;
 #endif
     op.Process();
 }
@@ -144,13 +149,31 @@ extern "C" __global__ __aicore__ void realtime_eplb_mega_moe_indexed(
 #endif
 }
 
+extern "C" __global__ __aicore__ void realtime_eplb_mega_moe_w4a8(
+    GM_ADDR context, GM_ADDR x, GM_ADDR ids, GM_ADDR weights, GM_ADDR descriptors,
+    GM_ADDR mask, GM_ADDR out, GM_ADDR tokens, GM_ADDR workspace, GM_ADDR tiling,
+    GM_ADDR prefill, GM_ADDR tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__CCE_AICORE__)
+    RunRealtimeMegaMoe<false, true>(context, x, ids, weights, descriptors, mask, out, tokens, workspace,
+                             tiling, prefill, tags, minTokens, epoch, offset, slices);
+#endif
+}
+
 extern "C" void launch_realtime_eplb_mega_moe(
     uint32_t blocks, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* weights,
     uint8_t* descriptors, uint8_t* mask, uint8_t* out, uint8_t* tokens, uint8_t* workspace, uint8_t* tiling,
     uint8_t* prefill, uint8_t* tags, uint32_t minTokens, uint64_t epoch, uint64_t offset, uint32_t slices,
-    uint32_t indexed)
+    uint32_t variant)
 {
-    if (indexed) {
+    if (variant == 2) {
+        realtime_eplb_mega_moe_w4a8<<<blocks, nullptr, stream>>>(context, x, ids, weights, descriptors,
+                                                                mask, out, tokens, workspace, tiling,
+                                                                prefill, tags, minTokens, epoch, offset, slices);
+        return;
+    }
+    if (variant == 1) {
         realtime_eplb_mega_moe_indexed<<<blocks, nullptr, stream>>>(context, x, ids, weights, descriptors,
                                                                    mask, out, tokens, workspace, tiling,
                                                                    prefill, tags, minTokens, epoch, offset, slices);

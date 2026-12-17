@@ -16,7 +16,7 @@ constexpr int64_t kMiB = 1024 * 1024;
 constexpr int64_t kStepBytes = 512;
 constexpr int64_t kListBytes = 512;
 constexpr int64_t kMaxTokens = 1024;
-constexpr int64_t kMaxLogical = 256;
+constexpr int64_t kMaxLogical = 512;
 constexpr int64_t kMaxTopK = 8;
 constexpr int64_t kIndexedMaxRoutes = 4096;
 constexpr int64_t kBlockedRows = 128;
@@ -107,12 +107,17 @@ std::tuple<at::Tensor, at::Tensor> run(
     TORCH_CHECK(ids.size(1) >= 1 && ids.size(1) <= kMaxTopK);
     TORCH_CHECK(tiling.dim() == 2 && x.size(0) <= tiling.size(0) && tiling.size(1) == kStepBytes);
     TORCH_CHECK(tiling.size(0) <= kMaxTokens && cores >= 8 && cores <= 32 && min_tokens > 0);
-    TORCH_CHECK(descriptors.nbytes() == 8 * kListBytes && slots > 1 && (slots + 1) * 8 <= kListBytes);
+    // Routed weights/scales plus four shared rows. W4A8 adds two
+    // routed FP32 compensation rows and executes shared experts separately.
+    const bool packed = descriptors.nbytes() == 10 * kListBytes;
+    TORCH_CHECK((packed ? shared_count == 0 : descriptors.nbytes() == 8 * kListBytes) &&
+                slots > 1 && (slots + 1) * 8 <= kListBytes);
     TORCH_CHECK((tags.numel() == 8 || tags.numel() == 16) && (slots - 1) * tags.numel() <= kMaxLogical);
     const int64_t capacity = tiling.size(0) * tags.numel() * std::min(slots, ids.size(1));
     TORCH_CHECK(shared_count >= 0 && shared_count <= MEGA_MOE_A3_MAX_SHARED_EXPERT_NUM);
     TORCH_CHECK(shared_width >= 0 && shared_width <= 32768 && (shared_count > 0) == (shared_width > 0));
-    const int64_t routed = 4 * kMiB + capacity * (4 * std::max(x.size(1), width) + 8) +
+    const int64_t bytes_per_channel = packed ? 6 : 4;
+    const int64_t routed = 4 * kMiB + capacity * (bytes_per_channel * std::max(x.size(1), width) + 8) +
                            indexed_workspace(tiling.size(0), ids.size(1), tags.numel(), slots);
     const int64_t mask_rows = std::min(tiling.size(0), kIndexedMaxRoutes / ids.size(1));
     const int64_t bitmap = ((mask_rows + 31) / 32 * 32) * tags.numel() * slots;
@@ -154,7 +159,7 @@ std::tuple<at::Tensor, at::Tensor> run(
     auto prefill_ptr = prefill ? addr(*prefill) : nullptr;
     auto tags_ptr = addr(tags);
     // Dispatch from tensor metadata only. No readback of the actual plan.
-    const bool indexed = x.size(0) >= kBlockedRows && ids.numel() <= kIndexedMaxRoutes &&
+    const bool indexed = !packed && x.size(0) >= kBlockedRows && ids.numel() <= kIndexedMaxRoutes &&
                          x.size(1) % 256 == 0 && !MegaMoeConfig::SupportsBatchedDispatch(
                              MegaMoeConfig::Platform::A3, x.size(1), width, slots * tags.numel(),
                              ids.size(1), tags.numel(), true);
@@ -165,7 +170,7 @@ std::tuple<at::Tensor, at::Tensor> run(
         const aclrtStream stream = current.stream(false);
         launch_realtime_eplb_mega_moe(cores, stream, context_ptr, x_ptr, ids_ptr, weights_ptr, lists_ptr,
                                       mask_ptr, out_ptr, tokens_ptr, workspace_ptr, tiling_ptr, prefill_ptr,
-                                      tags_ptr, min_tokens, epoch, offset, slices, indexed);
+                                      tags_ptr, min_tokens, epoch, offset, slices, packed ? 2U : static_cast<uint32_t>(indexed));
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("realtime_eplb_mega_moe", submit);

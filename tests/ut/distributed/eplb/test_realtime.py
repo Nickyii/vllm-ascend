@@ -136,6 +136,7 @@ def test_realtime_preserves_deferred_topk(monkeypatch, enabled, deferred):
 def test_realtime_megamoe_retains_logical_ids_and_masked_sp_shards():
     runtime = RealtimeEplb.__new__(RealtimeEplb)
     runtime.fused, runtime.min_tokens, runtime.tp_rank = True, 4, 1
+    runtime.one_source_group = True
     runtime._masks = {}
     runtime.set_batch_prefill_mask([5, 1], [5, 2], [0, 2], 8, "cpu")
     ids = torch.tensor([[0, 1], [3, 7], [0, 2], [4, 1]], dtype=torch.int32)
@@ -188,8 +189,45 @@ def test_realtime_megamoe_window_and_descriptor_limits():
         layout.descriptors(views)
     with pytest.raises(ValueError, match="1024"):
         MegaMoeLayout(8, 5, 4, 1024, 1024, 1025)
-    with pytest.raises(ValueError, match="256"):
-        MegaMoeLayout(16, 18, 4, 1024, 1024, 64)
+    with pytest.raises(ValueError, match="512"):
+        MegaMoeLayout(16, 34, 4, 1024, 1024, 64)
+
+
+def test_packed_megamoe_spare_carries_both_compensation_vectors():
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    layout = MegaMoeLayout(16, 25, 6, 5120, 4608, 1024, packed_int4=True)
+    assert layout.workspace_bytes >= 1024 * 16 * 6 * (6 * 5120 + 8)
+    assert layout.view_sizes == (11796480, 5898240, 36864, 40960, 18432, 20480)
+    assert layout.required_window_bytes >= layout.window_offset + sum(layout.view_sizes) + 2 * 1024**2
+    kinds = (torch.int8, torch.int8, torch.int64, torch.int64, torch.float32, torch.float32)
+    views = [
+        [torch.empty(n // dtype.itemsize, dtype=dtype)] * 25
+        for n, dtype in zip(layout.view_sizes, kinds, strict=True)
+    ]
+    assert len(layout.descriptors(views)) == 6
+    views[-1][-1] = torch.empty(5120, dtype=torch.int32)
+    with pytest.raises(ValueError, match="Unexpected MegaMoE view 5"):
+        layout.descriptors(views)
+
+
+def test_megamoe_dp_dummy_and_short_peers_still_enter_planning():
+    runtime = RealtimeEplb.__new__(RealtimeEplb)
+    runtime.fused, runtime.one_source_group, runtime.tp_rank = True, False, 1
+    runtime.min_tokens, runtime._masks = 1024, {}
+    ids = torch.zeros((3, 6), dtype=torch.int32)
+    kind = SimpleNamespace(name="FUSED_MC2")
+    runtime.set_batch_dummy()
+    runtime.route(0, ids, 6, 6, False, kind, None, False, False, None)
+    assert runtime.active_rows.tolist() == [0, 0, 0]
+    runtime.has_prefill = True
+    runtime.mask = torch.ones(5, dtype=torch.uint8)
+    runtime._masks.clear()
+    runtime.route(0, ids, 5, 6, False, kind, None, False, False, None)
+    assert runtime.active_rows.tolist() == [1, 1, 0]
+    runtime.one_source_group = True
+    runtime.route(0, ids, 5, 6, False, kind, None, False, False, None)
+    assert runtime.active_rows is None
 
 
 def test_realtime_megamoe_shared_activation_and_buffer_contract():

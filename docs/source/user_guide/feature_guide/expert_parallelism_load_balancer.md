@@ -47,15 +47,15 @@ need a second look. For those experts, a compact table gives the cumulative
 quota and physical destination of each instance. The kernel corrects the
 affected assignments before starting dispatch.
 
-The verified A3 backend chooses an indexed dispatch path for non-batched
+The verified A3 W8A8 backend chooses an indexed dispatch path for non-batched
 calls with at least 128 rows and at most 4096 top-k entries per rank. It
 reserves the native bitmap and inverse maps separately from replica staging.
-For ordinary single-chunk dispatch the mapping cores pass corrected physical
-counts to the permute stage. If no replica receives work, the dispatch and
+For ordinary single-chunk W8A8 dispatch with at most 256 logical experts,
+the mapping cores pass corrected physical counts to the permute stage. If no replica receives work, the dispatch and
 GMM stages use the primary stride. A device flag hands this decision to the
 matrix cores. Resident weights stay available for the next step.
 
-On a verified A3 single-round, non-batched dispatch loop, the first EP vector
+On a verified W8A8 single-round, non-batched A3 dispatch loop, the first EP vector
 cores pull tokens from the source ranks. After dispatch releases the first
 primary group to GMM1, the remaining vector cores stripe the two weight matrices
 and their scales across the next four groups. They write to the target rank's
@@ -106,13 +106,22 @@ accepts `0` for standalone realtime EPLB and `2` for this mixed kernel.
 Shared-expert fusion is tested directly at the operator level. To use native
 MegaMoE, disable EPLB and remove both EPLB configuration sections.
 
-The fused implementation requires eager execution, identical ordered TP, EP
-and MC2 groups, linear placement, BF16 activations, routed W8A8 NZ weights,
-packed INT64 scales and SwiGLU with an optional nonnegative activation clamp.
-The native local path accepts up to two W8A8 shared experts with their own
-projection width. They do not consume a routing slot or enter the placement
-histogram. The layout accepts EP8 or EP16, up to 256 logical experts, top-k
-up to 8 and at most 1024 rows per rank. The hidden size and combined gate/up
+The fused implementation requires eager execution, matching ordered EP and
+MC2 groups, linear placement, BF16 activations and SwiGLU with an optional
+nonnegative clamp. TP groups must be contiguous ordered subgroups of EP.
+For DP2 with TP8, use an 8192-token scheduler budget per DP group. A peer
+with no local prefill contributes a zero mask so that all EP ranks participate
+in the same placement barriers and apply the global token threshold.
+
+Routed weights use NZ storage with packed INT64 scales. W4A8 additionally
+requires the two FP32 compensation vectors. The kernel transfers all six
+views before dispatch and uses the standard A3 W4A8 dispatch and epilogue.
+Shared experts run separately in this configuration. The W8A8 operator also
+supports up to two local W8A8 shared experts with their own projection width.
+They do not consume a routing slot or enter the placement histogram.
+
+The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
+experts per rank, top-k up to 8 and at most 1024 rows per rank. The hidden size and combined gate/up
 widths must be multiples of 512. The numerical test
 below exercises EP16. Check available KV cache capacity after allocating spare
 rows and workspace.
@@ -120,6 +129,10 @@ rows and workspace.
 ```bash
 torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
 ```
+
+For packed W4A8, append `--packed-int4 --shape 384 5120 4608 --topk 6` to
+the command. This tests the compensation vectors as well as both packed
+weight matrices and their scales.
 
 The check compares valid outputs with native MegaMoE and validates the physical
 assignments against standalone Solve. It checks the complete resident weights

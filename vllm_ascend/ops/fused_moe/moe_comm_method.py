@@ -696,9 +696,12 @@ class FusedMC2CommImpl(MC2CommImpl):
                 topk_weights = topk_weights * routed_scaling_factor
         realtime = getattr(layer, "realtime_eplb", None)
         if realtime is not None:
-            if l1_bias is not None or l2_bias is not None:
-                raise ValueError("Realtime MegaMoE requires bias-free W8A8 routed projections")
             runtime, index = realtime
+            views = (weight1, weight2, weight_scales1, weight_scales2)
+            if (l1_bias is None) != (l2_bias is None) or runtime.packed_int4 != (l1_bias is not None):
+                raise ValueError("Realtime W4A8 requires both routed compensation vectors, W8A8 neither")
+            if runtime.packed_int4:
+                views += (l1_bias, l2_bias)
             return runtime.apply_mega_moe(
                 index,
                 self.mega_moe_symm_buffer,
@@ -706,7 +709,7 @@ class FusedMC2CommImpl(MC2CommImpl):
                 fused_experts_input.topk_ids,
                 topk_weights,
                 x_active_mask,
-                (weight1, weight2, weight_scales1, weight_scales2),
+                views,
                 shared_kwargs,
                 activation_kwargs,
             )

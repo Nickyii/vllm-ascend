@@ -23,18 +23,27 @@ def make_views(shape, rank, device):
     generator = torch.Generator().manual_seed(rank + 1)
     parts = []
     for dims in ((shape.hidden, shape.width), (shape.width // 2, shape.hidden)):
-        raw = torch.randint(-4, 5, (shape.slots, *dims), generator=generator, dtype=torch.int8)
+        if shape.packed_int4:
+            packed = (shape.slots, dims[0], dims[1] // 2)
+            raw = torch.randint(-128, 128, packed, generator=generator, dtype=torch.int8)
+        else:
+            raw = torch.randint(-4, 5, (shape.slots, *dims), generator=generator, dtype=torch.int8)
         raw[-1].zero_()
         parts.append([torch_npu.npu_format_cast(w.to(device), 29) for w in raw])
     for n in (shape.width, shape.hidden):
         raw = torch.rand((shape.slots, n), generator=generator).mul_(0.002).add_(0.005)
         raw[-1].zero_()
         parts.append(list(raw.view(torch.int32).long().to(device).unbind(0)))
+    if shape.packed_int4:
+        for n in (shape.width, shape.hidden):
+            bias = torch.randn((shape.slots, n), generator=generator)
+            bias[-1].zero_()
+            parts.append(list(bias.to(device).unbind(0)))
     return tuple(parts)
 
 
 def row_digest(views, index):
-    # Compare the complete two INT8 projections and both packed scale arrays.
+    # Compare both projections, scales and any precision compensation.
     # The diagnostic runs outside all timing and profiling intervals.
     digest = hashlib.sha256()
     for column in views:
@@ -228,6 +237,8 @@ def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, pro
 def main():
     """Check the native result, then validate routing, quotas and the resident row on all peers."""
     parser = argparse.ArgumentParser()
+    parser.add_argument("--packed-int4", action="store_true")
+    parser.add_argument("--topk", type=int, default=8)
     parser.add_argument("--ablate", action="store_true")
     parser.add_argument("--native-controls", action="store_true", help="Time native compact and spare layouts")
     parser.add_argument("--profile-dir")
@@ -236,6 +247,8 @@ def main():
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
     args = parser.parse_args()
+    if args.packed_int4 and (args.native_controls or args.ablate):
+        parser.error("W4A8 requires the non-indexed, separate shared expert controls")
     if args.repetitions < 1:
         parser.error("--repetitions must be positive")
     rank = int(os.environ["LOCAL_RANK"])
@@ -248,7 +261,7 @@ def main():
     world = dist.get_world_size()
     experts, hidden, width = args.shape
     assert experts % world == 0
-    layout = MegaMoeLayout(world, experts // world + 1, 8, hidden, width, 1024)
+    layout = MegaMoeLayout(world, experts // world + 1, args.topk, hidden, width, 1024, packed_int4=args.packed_int4)
     sym = get_symm_buffer_for_mega_moe(
         group,
         layout.slots * world,
@@ -313,6 +326,8 @@ def main():
             ("shared_pair", 512, 0, True),
         ]
     )
+    if layout.packed_int4:
+        cases = [case for case in cases if not case[0].startswith("shared")]
     for case, m, hot, prefill in cases:
         # A physical layer owns its own spare. Do not alias rows in this test.
         if case == "clamped" or case.startswith("shared"):
@@ -362,8 +377,10 @@ def main():
             l1_weights_sf=views[2],
             l2_weights_sf=views[3],
             x_active_mask=mask,
-            weight1_type=258,
-            weight2_type=258,
+            l1_bias=views[4] if layout.packed_int4 else None,
+            l2_bias=views[5] if layout.packed_int4 else None,
+            weight1_type=285 if layout.packed_int4 else 258,
+            weight2_type=285 if layout.packed_int4 else 258,
             **shared,
             **activation,
         )
