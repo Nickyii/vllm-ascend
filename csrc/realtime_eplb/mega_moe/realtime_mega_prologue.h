@@ -49,6 +49,8 @@ struct Prologue {
     bool receive{false};
     uint32_t sendExpert, sendTarget, notifyTarget, stripeId, stripeSize;
     GM_ADDR ids;
+    GM_ADDR xMask{nullptr};
+    GM_ADDR shardCounts{nullptr};
     GM_ADDR prefill;
     GM_ADDR descriptors;
     GM_ADDR partial;
@@ -87,8 +89,11 @@ struct Prologue {
         // During balanced execution lane zero owns the sequential solver.
         // Keep the other shards live in their own UB across planning.
         const uint32_t first = active == nullptr ? 0 : 1;
-        begin = lane < first ? 0 : rows * (lane - first) / (lanes - first);
-        end = lane < first ? 0 : rows * (lane + 1 - first) / (lanes - first);
+        const uint32_t batch = rows / (lanes - first);
+        const uint32_t extra = rows % (lanes - first);
+        const uint32_t shard = lane < first ? 0 : lane - first;
+        begin = shard * batch + (shard < extra ? shard : extra);
+        end = lane < first ? 0 : begin + batch + (shard < extra);
         mapped = scratch;
         partial = scratch + (1 << 16);
         count = reinterpret_cast<__gm__ int32_t*>(scratch + (1 << 18));
@@ -203,6 +208,14 @@ struct Prologue {
         auto pending = Local<int32_t>(8192, 1024);
         auto prefix = Local<int32_t>(16384, lanes * experts);
         auto totals = Local<int32_t>(102400, ranks * experts);
+        auto bins = Local<int32_t>(122880, experts + ranks);
+        auto valid = Local<uint8_t>(126976, 1024);
+        if (shardCounts != nullptr) {
+            Duplicate(bins, 0, experts + ranks);
+            if (xMask != nullptr) {
+                EplbCopyU8Gm2Ub(valid, Global<uint8_t>(xMask)[begin], end - begin);
+            }
+        }
         DataCopy(prefix, Global<int32_t>(partial), lane * experts);
         DataCopy(totals, Global<int32_t>(Loads(rank)), ranks * experts);
         Fence<HardEvent::MTE2_V>();
@@ -212,13 +225,18 @@ struct Prologue {
         uint32_t size = 0;
         for (uint32_t i = 0; i < end - begin; ++i) {
             const bool active = masks.GetValue(i) != 0;
+            const bool countRow = shardCounts != nullptr && (xMask == nullptr || valid.GetValue(i) != 0);
             for (uint32_t k = 0; k < topK; ++k) {
                 const uint32_t pos = i * topK + k;
                 const uint32_t e = routes.GetValue(pos);
                 if (e >= experts) {
                     continue;
                 }
-                routes.SetValue(pos, e + e / masters);
+                const uint32_t primary = e + e / masters;
+                routes.SetValue(pos, primary);
+                if (countRow) {
+                    bins.SetValue(primary, bins.GetValue(primary) + 1);
+                }
                 if (active && totals.GetValue(e) > static_cast<int32_t>(minTokens)) {
                     pending.SetValue(size++, (e << kFusedIdBits) | pos);
                 }
@@ -229,7 +247,14 @@ struct Prologue {
 
     __aicore__ inline void FinishRoutes(uint32_t size)
     {
+        auto bins = Local<int32_t>(122880, experts + ranks);
         if (end == begin) {
+            if (shardCounts != nullptr && lane > 0) {
+                Duplicate(bins, 0, experts + ranks);
+                Fence<HardEvent::V_MTE3>();
+                DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * (experts + ranks)], bins, experts + ranks);
+                PipeBarrier<PIPE_ALL>();
+            }
             return;
         }
         auto routes = Local<int32_t>(0, 1024);
@@ -252,13 +277,24 @@ struct Prologue {
                 for (uint32_t j = start; j < words; ++j) {
                     const int32_t entry = table.GetValue(j);
                     if (pos < (entry >> kFusedIdBits)) {
-                        routes.SetValue(record & kFusedIdMask, entry & kFusedIdMask);
+                        const uint32_t item = record & kFusedIdMask;
+                        const uint32_t dest = entry & kFusedIdMask;
+                        if (shardCounts != nullptr && j != start &&
+                            (xMask == nullptr || Local<uint8_t>(126976, 1024).GetValue(item / topK) != 0)) {
+                            const uint32_t primary = routes.GetValue(item);
+                            bins.SetValue(primary, bins.GetValue(primary) - 1);
+                            bins.SetValue(dest, bins.GetValue(dest) + 1);
+                        }
+                        routes.SetValue(item, dest);
                         break;
                     }
                 }
             }
         }
         Fence<HardEvent::S_MTE3>();
+        if (shardCounts != nullptr) {
+            DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * (experts + ranks)], bins, experts + ranks);
+        }
         EplbCopyUb2Gm(Global<int32_t>(mapped)[begin * topK], routes, (end - begin) * topK);
         PipeBarrier<PIPE_ALL>();
     }

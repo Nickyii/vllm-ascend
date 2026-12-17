@@ -43,9 +43,22 @@ extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
             plan.slices = slices < plan.masters ? slices : 0;
         }
 #endif
+#ifdef VLLM_ASCEND_EPLB_PERMUTE_HOOK
+        if (prefill != nullptr && info.common.recvRoundsMax == 1) {
+            plan.xMask = mask;
+            // Within the reserved first MiB, disjoint from route ids,
+            // partial histograms, compact plan and native scratch.
+            plan.shardCounts = workspace + (1 << 19);
+        }
+#endif
         plan.Run();
     }
     Kernel op;
+#ifdef VLLM_ASCEND_EPLB_PERMUTE_HOOK
+    if ASCEND_IS_AIV {
+        op.eplbCounts = plan.shardCounts;
+    }
+#endif
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
     if ASCEND_IS_AIV {
         if (plan.slices != 0 && (plan.fanout != 0 || plan.receive)) {

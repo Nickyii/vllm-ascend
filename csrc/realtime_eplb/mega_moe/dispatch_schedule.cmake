@@ -39,6 +39,9 @@ if(NOT dispatch MATCHES "placement->Publish" OR NOT dispatch MATCHES "placement-
    NOT entry MATCHES "params.placement = placement")
     message(FATAL_ERROR "Missing A3 realtime dispatch hooks")
 endif()
+# The mapping lanes also know the final physical histogram. Feed that
+# histogram into the private permute instead of counting every route twice.
+include(${CMAKE_CURRENT_SOURCE_DIR}/reuse_counts.cmake)
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")
