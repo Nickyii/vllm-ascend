@@ -4,6 +4,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -123,7 +124,7 @@ def main():
     )
     if rank == 0:
         print("context", sym.ccl_buffer_size, sym.context.shape, sym.context.dtype, flush=True)
-    impl = MegaMoeExecution(layout, 1, 1024, device)
+    impl = MegaMoeExecution(layout, 4, 1024, device)
     torch.ops.load_library(str(Path(runtime_module.__file__).resolve().parents[2] / "librealtime_eplb_ops.so"))
     views = make_views(layout, rank, device)
     if rank == 0:
@@ -141,7 +142,13 @@ def main():
         ("light", 1024, -2, True),
         ("multi", 1024, -6, True),
         ("heavy", 1024, -12, True),
+        ("clamped", 512, 0, True),
+        ("shared", 512, 0, True),
+        ("shared_independent", 512, masters, True),
     ):
+        # A physical layer owns its own spare. Do not alias rows in this test.
+        if case in {"clamped", "shared", "shared_independent"}:
+            views = make_views(layout, rank, device)
         gen = torch.Generator().manual_seed(100 + rank)
         x = torch.randn((m, layout.hidden), generator=gen).bfloat16().to(device)
         ids = logical_ids(m, rank, layout, hot)
@@ -154,6 +161,25 @@ def main():
         mask = mask.to(device)
         selected = prefill_rows(m, case, rank, world)
         active = selected.to(device=device, dtype=torch.uint8) if prefill else None
+        shared = {}
+        activation = {}
+        index = 0
+        if case == "clamped":
+            index = 1
+            activation = {"activation_clamp": 0.5}
+        if case.startswith("shared"):
+            index = 2 if case == "shared" else 3
+            shape = replace(layout, width=layout.width if index == 2 else 1024, slots=2)
+            local = make_views(shape, rank + world, device)
+            shared = dict(
+                shared_l1_weights=local[0][:1],
+                shared_l2_weights=local[1][:1],
+                shared_l1_weights_sf=local[2][:1],
+                shared_l2_weights_sf=local[3][:1],
+                shared_weight1_type=258,
+                shared_weight2_type=258,
+                shared_expert_quant_out_dtype=258,
+            )
         if rank == 0:
             print("native", case, flush=True)
         ref, ref_counts = mega_moe(
@@ -168,14 +194,16 @@ def main():
             x_active_mask=mask,
             weight1_type=258,
             weight2_type=258,
+            **shared,
+            **activation,
         )
         torch.npu.synchronize()
         if rank == 0:
             print("mixed", case, flush=True)
-        out, tokens = impl.run(0, sym, x, logical, scores, mask, active, views)
+        out, tokens = impl.run(index, sym, x, logical, scores, mask, active, views, shared, activation)
         torch.npu.synchronize()
         routed = impl.workspace[: m * layout.topk * 4].view(torch.int32).cpu().reshape(ids.shape)
-        tags = impl.tags[0].cpu()
+        tags = impl.tags[index].cpu()
         valid = mask.cpu().bool()
         hosts = routed[valid] // layout.slots
         slots = routed[valid] % layout.slots

@@ -331,7 +331,7 @@ class RealtimeEplb:
             logger.exception("Realtime EPLB could not publish a completed expert READ")
             os._exit(1)
 
-    def apply_mega_moe(self, index, sym, x, ids, weights, mask, views):
+    def apply_mega_moe(self, index, sym, x, ids, weights, mask, views, shared=None, activation=None):
         if not self.fused:
             raise RuntimeError("A standalone EPLB plan cannot be consumed by MegaMoE")
         if self.mega is None:
@@ -344,7 +344,7 @@ class RealtimeEplb:
             logger.info(
                 "Realtime MegaMoE mixed kernel rank=%d layout=%s window=%d", self.rank, layout, sym.ccl_buffer_size
             )
-        return self.mega.run(index, sym, x, ids, weights, mask, self.active_rows, views)
+        return self.mega.run(index, sym, x, ids, weights, mask, self.active_rows, views, shared, activation)
 
     def close(self):
         if self.fused:

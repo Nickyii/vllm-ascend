@@ -41,9 +41,13 @@ extern "C" __global__ __aicore__ void realtime_eplb_mega_moe(
     }
     Kernel op;
     constexpr uint32_t stride = vllm_ascend::mega::kDescriptorBytes;
+    // Only the routed lists participate in placement. MegaMoE schedules
+    // shared experts locally and combines their result using its own epilogue.
+    GM_ADDR shared = descriptors + 4 * stride;
     op.Init(context, x, workspace, weights, descriptors, descriptors + stride, descriptors + 2 * stride,
-            descriptors + 3 * stride, nullptr, nullptr, mask, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, out, tokens, workspace + vllm_ascend::mega::kPhaseBytes, tiling);
+            descriptors + 3 * stride, nullptr, nullptr, mask, nullptr, shared, shared + stride,
+            shared + 2 * stride, shared + 3 * stride, nullptr, nullptr, nullptr, out, tokens,
+            workspace + vllm_ascend::mega::kPhaseBytes, tiling);
     op.Process();
 #endif
 }
