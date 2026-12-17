@@ -488,6 +488,53 @@ if(NOT dispatch MATCHES "syncLoopIdx = nextFence" OR NOT dispatch MATCHES "Final
    NOT dispatch MATCHES "syncLoopIdx, uint32_t waitUntil\\)" OR NOT dispatch MATCHES "syncLoopIdx < combineFences_")
     message(FATAL_ERROR "Cannot install matched packed GMM2 and Combine signals")
 endif()
+set(_swizzle "${_mc2}/common/catlass/include/catlass/gemm/block/block_swizzle.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_swizzle}")
+file(SHA256 "${_swizzle}" _swizzle_sha)
+if(_swizzle_sha STREQUAL "5de52948982dcbd074bd2e1427e541e1734a17df1570456f69066ff35dbeb05c")
+# The weight tile is twice the size of the activation tile. For tall
+# routed experts, let more Cube cores read the same column panel.
+# The two projections retain their tile grids and combine must walk
+# exactly the same tile sequence as the down projection.
+string(REPLACE "    uint32_t combineFences_{0};"
+    [=[    uint32_t combineFences_{0};
+
+    CATLASS_DEVICE GemmCoord RoutedTile(Params const& p, BlockScheduler& schedule, uint32_t loop)
+    {
+        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch &&
+                      !MASK_ROUTING && !DedupOn_) {
+            if (p.balanceActivation && schedule.loopsMN.row() >= 8) {
+                const auto& grid = schedule.loopsMN;
+                if (grid.column() % 4 != 0 && grid.column() % 3 == 0) {
+                    Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1> narrow(
+                        schedule.problemShape, schedule.tileMN, grid);
+                    return narrow.GetBlockCoord(loop);
+                }
+                Catlass::Gemm::Block::GemmIdentityBlockSwizzle<4, 1> panel(
+                    schedule.problemShape, schedule.tileMN, grid);
+                return panel.GetBlockCoord(loop);
+            }
+        }
+        return schedule.GetBlockCoord(loop);
+    }]=] dispatch "${dispatch}")
+string(REPLACE [=[            // Compute block location
+            GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);]=]
+    [=[            // Compute block location
+            GemmCoord blockCoord = RoutedTile(params, blockScheduler, loopIdx);]=] dispatch "${dispatch}")
+string(REPLACE [=[                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+
+                WriteCombineTile]=]
+    [=[                GemmCoord blockCoord = RoutedTile(params, blockScheduler, loopIdx);
+                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+
+                WriteCombineTile]=] dispatch "${dispatch}")
+string(REGEX MATCHALL "RoutedTile\\(params, blockScheduler, loopIdx\\)" _routed_tile_sites "${dispatch}")
+list(LENGTH _routed_tile_sites _num_tile_sites)
+if(NOT _num_tile_sites EQUAL 3 OR NOT dispatch MATCHES "GemmCoord RoutedTile")
+    message(FATAL_ERROR "Packed tile schedule must cover both projections and their Combine consumer")
+endif()
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")

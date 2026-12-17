@@ -165,6 +165,14 @@ Activation is released only when the corresponding contiguous prefix is
 ready. This gives weight transfers more work to overlap without changing
 the order of the down projection or the logical routes.
 
+On the same packed prefill path, the weight tile occupies twice the
+space of the activation tile. For projections with at least eight tile
+rows, neighboring Cube cores visit a narrower panel of weight columns.
+They share four tile columns, or three when the grid divides evenly
+by three but not four. Gate/up and down projections keep their original
+tile sizes. Combine follows the down projection's tile order. Other
+CATLASS swizzle revisions retain the native order.
+
 On the non-batched A3 W4A8 prefill path, large down projections can
 publish partial results to Combine. Each Cube core signals when its
 Fixpipe writes for a tile range are complete. The two vector consumers
