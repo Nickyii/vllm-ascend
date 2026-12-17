@@ -37,6 +37,33 @@ __aicore__ inline void Fence()
     WaitFlag<event>(EVENT_ID0);
 }
 
+// Keep at least the native fraction of *rows* in the first activation
+// pass. A hot leading expert can reach that budget before the nominal
+// group boundary. Walk only the suffix and never postpone the original
+// boundary. AIC and AIV already use this same local receive table.
+template <typename Counts>
+__aicore__ inline uint32_t ActivationBoundary(Counts& counts, uint32_t ranks, uint32_t groups,
+                                              uint32_t nominal, uint32_t total)
+{
+    if (nominal < 3 || nominal >= groups || total == 0) {
+        return nominal;
+    }
+    const uint32_t tailBudget = total * (groups - nominal);
+    const uint32_t base = (ranks - 1) * groups;
+    uint32_t boundary = nominal;
+    uint32_t suffix = 0;
+    for (uint32_t i = groups - 1; i >= 2; --i) {
+        suffix += counts.GetValue(base + i);
+        if (suffix * groups > tailBudget) {
+            break;
+        }
+        if (i < boundary) {
+            boundary = i;
+        }
+    }
+    return boundary;
+}
+
 // The native A3 kernel owns both ends of its KFC window. Reserve a disjoint
 // area between its activation/result payload and its tail counters. All ranks
 // use an identical offset, including ranks with no active prefill tokens.

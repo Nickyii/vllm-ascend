@@ -60,9 +60,9 @@ def logical_ids(m, rank, layout, hot):
 
 def prefill_rows(m, case, rank, world):
     active = torch.ones(m, dtype=torch.bool)
-    if case == "padded" and rank == world - 1:
+    if case in {"padded", "padded_primary"} and rank == world - 1:
         active[-15:] = False
-    if case == "mixed":
+    if case in {"mixed", "mixed_primary"}:
         # Simulate a decode-only peer plus interleaved decode and prefill.
         active[::5] = False
         if rank == world - 1:
@@ -295,6 +295,9 @@ def main():
         ("heavy", 1024, -12, True),
     ]
     if args.batch_sweep:
+        # Compact primary-only dispatch must preserve decode and padding
+        # counts when there is no placement but the global prefill mask is set.
+        cases.extend([("mixed_primary", 1024, -1, True), ("padded_primary", 1024, -1, True)])
         # Keep the same logical layer, skew generator and weights for the
         # small and large local batches. Layer zero owns the routed views.
         cases.extend(
@@ -321,7 +324,7 @@ def main():
         primary = (ids + ids // masters).to(device)
         scores = torch.rand((m, layout.topk), generator=gen).softmax(-1).to(device)
         mask = torch.ones(m, dtype=torch.int8)
-        if case == "padded" and rank == world - 1:
+        if case in {"padded", "padded_primary"} and rank == world - 1:
             mask[-15:] = 0
         mask = mask.to(device)
         selected = prefill_rows(m, case, rank, world)
@@ -434,7 +437,7 @@ def main():
             if expert >= 0:
                 assert results[target]["resident_sha256"] == results[expert // masters]["source_sha256"][expert]
         assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
-        expect_replica = prefill and case not in {"even", "under_minimum"}
+        expect_replica = prefill and case not in {"even", "under_minimum", "mixed_primary", "padded_primary"}
         if not case.startswith("sweep_"):
             assert (sum(r["routes"] for r in results) > 0) == expect_replica
     dist.barrier()

@@ -114,6 +114,7 @@ __aicore__ inline void RunRealtimeMegaMoe(
     if (primaryLayout) {
         op.UsePrimaryLayout();
     }
+    op.balanceActivation = !Indexed && prefill != nullptr && !primaryLayout;
 #endif
     op.Process();
 }

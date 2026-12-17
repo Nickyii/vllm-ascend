@@ -52,6 +52,31 @@ if(NOT dispatch MATCHES "placement->Publish" OR NOT dispatch MATCHES "placement-
    NOT entry MATCHES "params.placement = placement")
     message(FATAL_ERROR "Missing A3 realtime dispatch hooks")
 endif()
+# Both local core types compute the same receive total after the
+# per-rank count table is published. No extra cross-core fence is needed.
+foreach(_variable IN ITEMS dispatch entry)
+    string(REPLACE "vllm_ascend::mega::Prologue* placement{nullptr};"
+        "vllm_ascend::mega::Prologue* placement{nullptr};\n        bool balanceActivation{false};"
+        ${_variable} "${${_variable}}")
+endforeach()
+string(REPLACE "params.placement = placement;"
+    "params.placement = placement;\n        params.balanceActivation = balanceActivation;" entry "${entry}")
+string(REPLACE "params.epilogueGranularity" "realtimeBoundary_" dispatch "${dispatch}")
+string(REPLACE "uint16_t syncgmmIdx = 0;"
+    "uint16_t syncgmmIdx = 0;\n    uint32_t realtimeBoundary_{0};" dispatch "${dispatch}")
+string(REPLACE "return rounds < 1 ? 1 : rounds;"
+    [=[realtimeBoundary_ = params.epilogueGranularity;
+        if constexpr (!BatchedDispatch && !MASK_ROUTING) {
+            if (params.balanceActivation && rounds == 1) {
+                realtimeBoundary_ = vllm_ascend::mega::ActivationBoundary(
+                    cumsumMM, params.EP, params.expertPerRank, params.epilogueGranularity, totalRows);
+            }
+        }
+        return rounds < 1 ? 1 : rounds;]=] dispatch "${dispatch}")
+if(NOT dispatch MATCHES "mega::ActivationBoundary" OR NOT dispatch MATCHES "uint32_t realtimeBoundary_"
+   OR NOT entry MATCHES "params.balanceActivation = balanceActivation")
+    message(FATAL_ERROR "No matching A3 activation schedule")
+endif()
 # The mapping lanes also know the final physical histogram. Feed that
 # histogram into the private permute instead of counting every route twice.
 include(${CMAKE_CURRENT_SOURCE_DIR}/reuse_counts.cmake)
