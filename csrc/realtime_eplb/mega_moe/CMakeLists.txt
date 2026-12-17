@@ -7,8 +7,11 @@ if(NOT EXISTS "${_mega}/mega_moe_arch22.h" OR
     return()
 endif()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/dispatch_schedule.cmake)
 ascendc_library(realtime_eplb_mega SHARED ${CMAKE_CURRENT_SOURCE_DIR}/realtime_eplb_mega_moe.cpp)
 ascendc_include_directories(realtime_eplb_mega PRIVATE
+    ${_eplb_schedule}
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${_mega}
     ${_mc2}/common/op_kernel

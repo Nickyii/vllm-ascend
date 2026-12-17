@@ -9,7 +9,7 @@
 
 extern "C" void launch_realtime_eplb_mega_moe(
     uint32_t, void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
-    uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint64_t, uint64_t);
+    uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint64_t, uint64_t, uint32_t);
 
 namespace {
 constexpr int64_t kMiB = 1024 * 1024;
@@ -80,8 +80,9 @@ std::tuple<at::Tensor, at::Tensor> run(
     const at::Tensor& descriptors, const c10::optional<at::Tensor>& mask, const at::Tensor& workspace,
     const at::Tensor& tiling, const c10::optional<at::Tensor>& prefill, const at::Tensor& tags,
     int64_t min_tokens, int64_t epoch, int64_t offset, int64_t cores, int64_t slots, int64_t width,
-    int64_t shared_count, int64_t shared_width)
+    int64_t shared_count, int64_t shared_width, int64_t slices)
 {
+    TORCH_CHECK(slices >= 0 && slices <= 4);
     TORCH_CHECK(x.is_privateuseone() && x.dim() == 2 && x.size(0) > 0);
     check_tensor(x, x, at::kBFloat16);
     check_tensor(ids, x, at::kInt);
@@ -142,7 +143,7 @@ std::tuple<at::Tensor, at::Tensor> run(
     cmd.SetCustomHandler([=]() -> int {
         launch_realtime_eplb_mega_moe(cores, stream, context_ptr, x_ptr, ids_ptr, weights_ptr, lists_ptr,
                                       mask_ptr, out_ptr, tokens_ptr, workspace_ptr, tiling_ptr, prefill_ptr,
-                                      tags_ptr, min_tokens, epoch, offset);
+                                      tags_ptr, min_tokens, epoch, offset, slices);
         return 0;
     });
     cmd.Run();
@@ -167,6 +168,6 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, m)
     m.def("npu_realtime_eplb_mega_moe(Tensor context, Tensor x, Tensor ids, Tensor weights, Tensor descriptors, "
           "Tensor? mask, Tensor(a!) workspace, Tensor tiling, Tensor? prefill, Tensor(b!) tags, int min_tokens, "
           "int epoch, int offset, int cores, int slots, int width, int shared_count, "
-          "int shared_width) -> (Tensor, Tensor)");
+          "int shared_width, int slices=1) -> (Tensor, Tensor)");
     m.impl("npu_realtime_eplb_mega_moe", c10::DispatchKey::PrivateUse1, &run);
 }

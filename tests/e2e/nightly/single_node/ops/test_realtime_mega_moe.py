@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Numerical EP test. Run with torchrun on one A3 supernode, one process per device."""
 
+import argparse
 import json
 import os
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -102,7 +104,74 @@ def measure(impl, sym, x, logical, scores, mask, active, views, group):
     return {"miss_us": elapsed(True), "hit_us": elapsed(False), "primary_us": elapsed(False, False)}
 
 
+def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, profile_dir=None):
+    """Matched miss/hit samples. Keep reset and result transfers outside the events."""
+    rank = dist.get_rank(group)
+    options = (0, 1, 2, 4)
+    previous = impl.transfer_slices
+    runs = []
+    reference = None
+    for slices in options:
+        impl.transfer_slices = slices
+        impl.tags[0].fill_(-1)
+        y, counts = impl.run(0, sym, x, ids, scores, mask, active, views)
+        actual = (y.cpu(), counts.cpu(), impl.tags[0].cpu())
+        if reference is None:
+            reference = actual
+        else:
+            for result, expected in zip(actual, reference, strict=True):
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def one(slices, cold):
+        impl.transfer_slices = slices
+        if cold:
+            impl.tags[0].fill_(-1)
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record()
+        impl.run(0, sym, x, ids, scores, mask, active, views)
+        end.record()
+        runs.append((slices, cold, start, end))
+
+    dist.barrier(group)
+    for rep in range(12):
+        # Rotate the starting schedule, reverse direction on alternate cycles.
+        order = options[rep % len(options) :] + options[: rep % len(options)]
+        for slices in order if rep % 2 == 0 else reversed(order):
+            one(slices, True)
+            one(slices, False)
+    torch.npu.synchronize()
+    measurements = [(s, cold, round(a.elapsed_time(b) * 1000, 2)) for s, cold, a, b in runs]
+    if profile_dir:
+        torch.npu.synchronize()
+        dist.barrier(group)
+        trace = nullcontext()
+        if rank == 0:
+            profiler = torch_npu.profiler
+            trace = profiler.profile(
+                activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+                on_trace_ready=profiler.tensorboard_trace_handler(profile_dir),
+                record_shapes=False,
+                with_stack=False,
+            )
+        with trace:
+            dist.barrier(group)
+            for _ in range(4):
+                for slices in options:
+                    one(slices, True)
+                    one(slices, False)
+            torch.npu.synchronize()
+        dist.barrier(group)
+    impl.transfer_slices = previous
+    return measurements
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ablate", action="store_true")
+    parser.add_argument("--profile-dir")
+    parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
+    args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(rank)
     torch.npu.config.allow_internal_format = True
@@ -111,7 +180,9 @@ def main():
     group = dist.new_group(backend="hccl")
     group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
     world = dist.get_world_size()
-    layout = MegaMoeLayout(world, 128 // world + 1, 8, 4096, 3072, 1024)
+    experts, hidden, width = args.shape
+    assert experts % world == 0
+    layout = MegaMoeLayout(world, experts // world + 1, 8, hidden, width, 1024)
     sym = get_symm_buffer_for_mega_moe(
         group,
         layout.slots * world,
@@ -169,7 +240,9 @@ def main():
             activation = {"activation_clamp": 0.5}
         if case.startswith("shared"):
             index = 2 if case == "shared" else 3
-            shape = replace(layout, width=layout.width if index == 2 else 1024, slots=2)
+            shape = replace(
+                layout, width=layout.width if index == 2 else (1024 if layout.width != 1024 else 2048), slots=2
+            )
             local = make_views(shape, rank + world, device)
             shared = dict(
                 shared_l1_weights=local[0][:1],
@@ -232,6 +305,19 @@ def main():
             checks["quota_errors"] = check_quota(m, layout, device, case, hot, selected, routed, ids, rank)
         if case in {"hit", "even", "light", "multi", "heavy"}:
             checks.update(measure(impl, sym, x, logical, scores, mask, active, views, group))
+        if args.ablate and case in {"hit", "light", "multi", "heavy"}:
+            checks["pipeline_us"] = compare_schedules(
+                impl,
+                sym,
+                x,
+                logical,
+                scores,
+                mask,
+                active,
+                views,
+                group,
+                args.profile_dir if case == "multi" else None,
+            )
         results = [None] * world
         dist.all_gather_object(results, checks)
         if rank == 0:
@@ -247,6 +333,8 @@ def main():
     dist.barrier()
     if rank == 0:
         print("EP_PROBE_OK", flush=True)
+    sym.destroy()
+    dist.destroy_process_group(group)
     dist.destroy_process_group()
 
 

@@ -42,6 +42,9 @@ struct Prologue {
     uint32_t lane, lanes, rank, ranks, rows, topK, experts, masters, hidden, width;
     uint32_t begin, end, minTokens;
     uint64_t epoch, windowOffset;
+    uint32_t slices{0}, fanout{0};
+    bool receive{false};
+    uint32_t sendExpert, sendTarget, notifyTarget, stripeId, stripeSize;
     GM_ADDR ids;
     GM_ADDR prefill;
     GM_ADDR descriptors;
@@ -283,8 +286,6 @@ struct Prologue {
         DataCopy(tags, Global<int32_t>(resident), ranks);
         Fence<HardEvent::MTE2_S>();
         int32_t transfers = plan.GetValue(0);
-        uint32_t fanout = 0;
-        bool receive = false;
         bool changed = false;
         for (int32_t i = 0; i < transfers; ++i) {
             int32_t e = plan.GetValue(kControlStride + i);
@@ -298,6 +299,32 @@ struct Prologue {
                 receive |= target == rank;
                 tags.SetValue(target, e);
             }
+        }
+        if (slices != 0) {
+            // Capture the plan in per-core scalars before native dispatch
+            // reuses UB. Only the first EP lanes fetch per-source tokens.
+            if (lane < fanout) {
+                notifyTarget = plan.GetValue(3 * kControlStride + send.GetValue(lane));
+            }
+            if (lane >= ranks && fanout != 0) {
+                const uint32_t worker = lane - ranks;
+                const uint32_t link = worker % fanout;
+                const uint32_t index = send.GetValue(link);
+                sendExpert = plan.GetValue(kControlStride + index) % masters;
+                sendTarget = plan.GetValue(3 * kControlStride + index);
+                stripeId = worker / fanout;
+                stripeSize = (lanes - ranks + fanout - 1 - link) / fanout;
+            }
+            // State is private to one stream. The next use of these tags
+            // follows completion of this kernel, including the last group.
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            if (lane == 0 && changed) {
+                Fence<HardEvent::S_MTE3>();
+                DataCopy(Global<int32_t>(resident), tags, ranks);
+            }
+            PipeBarrier<PIPE_ALL>();
+            return;
         }
         if (fanout != 0) {
             // Stripe the AIVs over outgoing links, including remainders
@@ -332,6 +359,44 @@ struct Prologue {
         }
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
+    }
+
+    // These hooks run only in the audited single-round INT8 receive
+    // loop. Drain and restore its two ping-pong credits before borrowing
+    // the lower 64 KiB of UB. The route tables at the UB tail stay live.
+    __aicore__ inline void Transfer(uint32_t group)
+    {
+        if (lane < ranks) {
+            return;
+        }
+        const bool push = fanout && group > 0 && group <= slices;
+        const bool pull = receive && group == masters;
+        if (!push && !pull) {
+            return;
+        }
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        if (push) {
+            CopyExpert(sendExpert, sendTarget, true, stripeId + (group - 1) * stripeSize, stripeSize * slices);
+        } else {
+            auto flag = reinterpret_cast<__gm__ int64_t*>(Window(rank) + kControlStride * kCacheLine);
+            gm_signal_wait_until_eq_for_barrier(flag, static_cast<int64_t>(epoch));
+            CopyExpert(masters, rank, false, lane - ranks, lanes - ranks);
+        }
+        PipeBarrier<PIPE_ALL>();
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+
+    __aicore__ inline void Publish(uint32_t group)
+    {
+        // Dispatch has already synchronized all AIV writers. Every send
+        // finishes before any destination is allowed to wait for its spare.
+        if (group == slices && lane < fanout) {
+            auto flag = reinterpret_cast<__gm__ int64_t*>(Window(notifyTarget) + kControlStride * kCacheLine);
+            gm_store(flag, static_cast<int64_t>(epoch));
+            gm_dcci(flag);
+        }
     }
 
     __aicore__ inline void Run()

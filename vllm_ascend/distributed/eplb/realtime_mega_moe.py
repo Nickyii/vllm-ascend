@@ -114,13 +114,14 @@ class MegaMoeLayout:
 class MegaMoeExecution:
     """One stream-ordered workspace shared by the model's routed layers."""
 
-    def __init__(self, layout, layers, min_tokens, device, library=None):
+    def __init__(self, layout, layers, min_tokens, device, library=None, *, transfer_slices=1):
         path = library or Path(__file__).resolve().parents[2] / "librealtime_eplb_mega_ops.so"
         if not Path(path).is_file():
             raise RuntimeError("Build realtime MegaMoE against a CANN installation with arch22 MegaMoE headers")
         torch.ops.load_library(str(path))
         self.layout = layout
         self.min_tokens = min_tokens
+        self.transfer_slices = transfer_slices
         self.device = device
         self.cores = int(torch.npu.get_device_properties(device).cube_core_num)
         self.tilings = {}
@@ -138,8 +139,16 @@ class MegaMoeExecution:
             raise ValueError("All expert views must be on the local NPU")
         if layout not in self.tilings:
             self.tilings[layout] = torch.ops._C_ascend.realtime_eplb_mega_tilings(
-                layout.capacity, layout.hidden, layout.width, layout.ranks, layout.slots, layout.topk, self.cores,
-                layout.shared_count, layout.shared_width, layout.activation_clamp,
+                layout.capacity,
+                layout.hidden,
+                layout.width,
+                layout.ranks,
+                layout.slots,
+                layout.topk,
+                self.cores,
+                layout.shared_count,
+                layout.shared_width,
+                layout.activation_clamp,
             ).to(self.device)
         if self.workspace is None or self.workspace.numel() < layout.workspace_bytes:
             self.workspace = torch.empty(layout.workspace_bytes, device=self.device, dtype=torch.uint8)
@@ -175,4 +184,5 @@ class MegaMoeExecution:
             layout.width,
             layout.shared_count,
             layout.shared_width,
+            self.transfer_slices,
         )
