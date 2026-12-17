@@ -304,6 +304,108 @@ if(NOT dispatch MATCHES "coreLoops \\+= RunGmm1Expert" OR NOT dispatch MATCHES "
    OR NOT dispatch MATCHES "syncIdx \\+ 2 == nSyncSwiglu")
     message(FATAL_ERROR "Cannot install packed spare activation boundaries")
 endif()
+# A sender needs independent Cube work while spare AIVs push
+# weights. Issue the busiest primary first. Preserve physical row
+# ranges, the EP permutation, intermediate tensors and GMM2.
+string(REPLACE "    bool splitSpare_{false};" [=[    bool splitSpare_{false};
+    uint32_t leadGroup_{0};
+    uint32_t leadBase_{0};
+    uint32_t leadRows_{0};
+
+    CATLASS_DEVICE uint32_t PhysicalGroup(uint32_t slot) const
+    {
+        return slot == 0 ? leadGroup_ : (slot <= leadGroup_ ? slot - 1 : slot);
+    }
+
+    CATLASS_DEVICE uint32_t TransferPosition(uint32_t group) const
+    {
+        return group == leadGroup_ ? 0 : (group < leadGroup_ ? group + 1 : group);
+    }
+
+    CATLASS_DEVICE void SelectLeadGroup(Params const& p, int64_t rounds)
+    {
+        leadGroup_ = 0;
+        if constexpr (!BatchedDispatch && !MASK_ROUTING && !DedupOn_ &&
+                      std::is_same_v<ElementB, AscendC::int4b_t>) {
+            const uint32_t groups = p.expertPerRank;
+            const uint32_t base = (p.EP - 1) * groups;
+            if (!p.balanceActivation || rounds != 1 || groups < 3 || p.listLen != groups ||
+                cumsumMM.GetValue(base + groups - 1) != 0) {
+                return;
+            }
+            const uint32_t first = cumsumMM.GetValue(base);
+            constexpr uint32_t tile = L1TileShape::M / GATE_UP_ROWS_PER_TOKEN;
+            uint32_t threshold = first + 4 * tile;
+            if (threshold < 8 * tile) {
+                threshold = 8 * tile;
+            }
+            uint32_t prefix = first;
+            for (uint32_t g = 1; g + 1 < groups; ++g) {
+                const uint32_t rows = cumsumMM.GetValue(base + g);
+                if (rows >= threshold) {
+                    leadBase_ = prefix;
+                    leadGroup_ = g;
+                    leadRows_ = rows;
+                    threshold = rows + 1;
+                }
+                prefix += rows;
+            }
+        }
+    }]=] dispatch "${dispatch}")
+string(REPLACE "return rounds < 1 ? 1 : rounds;"
+    "SelectLeadGroup(params, rounds);\n        return rounds < 1 ? 1 : rounds;" dispatch "${dispatch}")
+# Transfer slots are ordered by issue time. Reads and writes still use
+# physical group addresses, including any cold transfer staging lanes.
+string(REPLACE "!params.placement->Moving(groupIdx)" "!params.placement->Moving(TransferPosition(groupIdx))"
+    dispatch "${dispatch}")
+string(REPLACE "PullRecvExpertRows(params, groupIdx, prevGroupSum1, pingpongIdx);"
+    [=[if (leadGroup_ != 0 && groupIdx <= leadGroup_) {
+                    const uint32_t expert = PhysicalGroup(groupIdx);
+                    const uint32_t firstRow = groupIdx == 0 ? leadBase_ :
+                        prevGroupSum1 - cumsumMM.GetValue((params.EP - 1) * params.expertPerRank + groupIdx - 1);
+                    PullRecvExpertRows(params, expert, firstRow, pingpongIdx);
+                } else {
+                    PullRecvExpertRows(params, groupIdx, prevGroupSum1, pingpongIdx);
+                }]=] dispatch "${dispatch}")
+# RunGmm1Expert waits on the issue position. Only its descriptor lookup
+# uses the physical expert id. The primary list has separate tensor views.
+string(REPLACE [=[int32_t arrayGroupIdx = params.listLen == 1 ? 0 : groupIdx;
+        gmB1.SetGlobalBuffer]=]
+    [=[int32_t arrayGroupIdx = params.listLen == 1 ? 0 : PhysicalGroup(groupIdx);
+        gmB1.SetGlobalBuffer]=] dispatch "${dispatch}")
+string(REPLACE "w1PrefetchRangeThisRound.Contains(groupIdx)" "w1PrefetchRangeThisRound.Contains(PhysicalGroup(groupIdx))"
+    dispatch "${dispatch}")
+string(REPLACE "            const uint32_t leading = SparePrefix(params, groupIdx, currentM / GATE_UP_ROWS_PER_TOKEN)"
+    [=[            if (leadGroup_ != 0 && groupIdx <= leadGroup_) {
+                // A contiguous prefix becomes ready one slot later until
+                // the pivot. Protect the original activation boundaries.
+                const uint32_t expert = PhysicalGroup(groupIdx);
+                const uint32_t rows = cumsumMM.GetValue((params.EP - 1) * params.expertPerRank + expert);
+                const int64_t offset = (groupIdx == 0 ? leadBase_ : preCurrentmSum - leadRows_) *
+                                       GATE_UP_ROWS_PER_TOKEN;
+                const uint32_t loops = RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx,
+                    rows * GATE_UP_ROWS_PER_TOKEN, startCoreIdx, syncGroupIdx, readyExperts,
+                    w1PrefetchRangeThisRound, gmB1, offset * params.gmm1InputExpertSlotWidth,
+                    0, offset * params.gmmOutPreRowStride);
+                if (groupIdx != 0) {
+                    NotifyGmm1Expert(params, blockMmad, groupIdx - 1, syncLoopIdx, chunkIdx);
+                }
+                if (groupIdx == leadGroup_) {
+                    NotifyGmm1Expert(params, blockMmad, groupIdx, syncLoopIdx, chunkIdx);
+                }
+                preCurrentmSum += rows;
+                gmGroupOffsetA = preCurrentmSum * GATE_UP_ROWS_PER_TOKEN * params.gmm1InputExpertSlotWidth;
+                gmGroupOffsetC = preCurrentmSum * GATE_UP_ROWS_PER_TOKEN * params.gmmOutPreRowStride;
+                startCoreIdx = (startCoreIdx + loops) % coreNum;
+                continue;
+            }
+            const uint32_t leading = SparePrefix(params, groupIdx, currentM / GATE_UP_ROWS_PER_TOKEN)]=]
+    dispatch "${dispatch}")
+if(NOT dispatch MATCHES "SelectLeadGroup\\(params, rounds\\)" OR NOT dispatch MATCHES "Moving\\(TransferPosition" OR
+   NOT dispatch MATCHES "0 : PhysicalGroup\\(groupIdx\\)" OR NOT dispatch MATCHES "preCurrentmSum - leadRows_" OR
+   NOT dispatch MATCHES "PullRecvExpertRows\\(params, expert, firstRow")
+    message(FATAL_ERROR "Cannot safely reorder primary experts")
+endif()
 # W4A8 GMM2 and Combine share an identical per-core tile order. Let
 # each AIC publish a bounded number of Fixpipe completions per large
 # expert. Its two consumers wait only for their current tile range.

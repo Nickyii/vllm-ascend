@@ -157,6 +157,14 @@ ping-pong buffer. Longer rows use the original tiled loop. CMake checks the
 toolkit headers before generating these private specializations in the build
 directory. Installed CANN headers and the native operator stay unchanged.
 
+A rank with no routed rows in its spare slot can pull a busy primary
+first. On the non-batched single-round W4A8 path, the vector and Cube
+cores select the same expert from the receive counts. Pull and gate/up
+projection use the new issue order but write to the original row ranges.
+Activation is released only when the corresponding contiguous prefix is
+ready. This gives weight transfers more work to overlap without changing
+the order of the down projection or the logical routes.
+
 On the non-batched A3 W4A8 prefill path, large down projections can
 publish partial results to Combine. Each Cube core signals when its
 Fixpipe writes for a tile range are complete. The two vector consumers
