@@ -163,6 +163,11 @@ core consumes the prefix signal exactly once, even when it has no tiles
 in that prefix. Activation readiness still follows the original expert
 boundaries.
 
+The first primary and the spare use split projections only when the
+input workspace stride equals the hidden size. If the down projection
+needs a wider input, both use whole experts so activation cannot overwrite
+unread input rows.
+
 The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
 experts per rank and top-k up to 8. The hidden size and combined gate/up
 widths must be multiples of 512. W8A8 supports up to 1024 rows per rank.
@@ -241,6 +246,12 @@ the command. This tests the compensation vectors as well as both packed
 weight matrices and their scales. It checks fused INT8 shared experts with
 equal and different projection widths, two shared experts, a full prefill
 chunk and a decode-only batch.
+
+To test the wider workspace stride, append these arguments to the base command
+
+```bash
+--packed-int4 --shape 384 2048 6144 --topk 6 --wide-prefill --batch-sweep
+```
 
 The check compares valid outputs with native MegaMoE and validates the physical
 assignments against standalone Solve. For W4A8 the reference additionally

@@ -256,7 +256,10 @@ string(REPLACE "    uint32_t nSyncSwiglu;"
     {
         if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch && !MASK_ROUTING) {
             constexpr uint32_t block = L1TileShape::M / GATE_UP_ROWS_PER_TOKEN;
-            if (params.balanceActivation && group + 1 == params.expertPerRank && tokens >= 16 * block) {
+            // The activated output reuses the input workspace. A wider
+            // down-projection input would overwrite the unread suffix.
+            if (params.balanceActivation && params.gmm1InputExpertSlotWidth == params.problemShape.k() &&
+                group + 1 == params.expertPerRank && tokens >= 16 * block) {
                 return tokens / (2 * block) * block;
             }
         }
@@ -621,7 +624,7 @@ string(REPLACE "    uint32_t leadRows_{0};"
         if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch &&
                       !MASK_ROUTING && !DedupOn_) {
             if (leadGroup_ != 0 && leadRows_ >= 16 * tile && p.expertPerRank + 2 <= signals &&
-                p.ptrMaskBuffer == nullptr) {
+                p.ptrMaskBuffer == nullptr && p.gmm1InputExpertSlotWidth == p.problemShape.k()) {
                 return (leadRows_ / (4 * tile)) * tile;
             }
         }
