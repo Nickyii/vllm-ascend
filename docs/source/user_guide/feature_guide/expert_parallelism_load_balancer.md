@@ -182,6 +182,16 @@ transfer can overlap dispatch. The extra workspace scales with the configured
 capacity. Both the chunk size and the placement decisions are private to the
 realtime operator.
 
+In single-chunk W4A8 prefill, each sender already knows where each
+physical expert's rows start and end after permutation. For an eligible
+dispatch, the sender publishes only the boundaries for the receiving
+rank after the scatter fence. A rank with `P` local slots receives
+`P + 1` consecutive offsets per sender, padded to a 32-byte DMA block.
+Each adjacent pair gives the start and count for one slot. The receiver
+restores the usual tables before the first projection. Batched dispatch,
+rank masking, deduplication and layouts without reusable counts retain
+the native exchange.
+
 On the audited A3 packed prefill schedule, a large spare can signal
 activation after the first tile-aligned half of its gate/up projection.
 Both halves share a single completion signal to the down projection.

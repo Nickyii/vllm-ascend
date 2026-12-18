@@ -40,10 +40,30 @@ void LoadRealtimeCounts(AscendC::GlobalTensor<int32_t> const& mapped,
     }
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Add(totalExpertCount, prefixExpertCount, table[before * width], width);
-    if (coreIdx == 0) {
+    // A compact exchange publishes the boundaries after offsets are built.
+    // No reader needs this rank's full count row on that path.
+    if (coreIdx == 0 && !params_.compactCounts) {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::DataCopy(counts, totalExpertCount, width);
     }
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
+// Core zero owns no tokens. Its pre-scatter offsets are the common
+// exclusive prefix. Reserve a leading zero so any receiver needs only
+// group_count + 1 successive boundaries, even when its first group is 0.
+CATLASS_DEVICE
+void PublishRealtimeEnds(GM_ADDR workspace)
+{
+    const uint32_t width = params_.alignedNumExperts;
+    auto ends = AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECCALC, 32768, width + 8);
+    AscendC::Duplicate<int32_t>(ends, 0, 8);
+    AscendC::Add(ends[8], tokenPerExpertOffset, totalExpertCount, width);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::GlobalTensor<int32_t> row;
+    row.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace));
+    AscendC::DataCopy(row, ends, width + 8);
     AscendC::PipeBarrier<PIPE_ALL>();
 }
