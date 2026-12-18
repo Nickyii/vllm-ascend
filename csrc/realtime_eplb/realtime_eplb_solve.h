@@ -27,7 +27,7 @@ constexpr uint32_t kColTile = 256;
 constexpr uint32_t kRankBatch = 16;
 
 // The fused A3 backend uses at most 512 logical experts, 16 ranks and
-// 8192 routes per source. A logical expert maps to one offset, followed
+// 32768 routes per source. A logical expert maps to one offset, followed
 // by (exclusive local end, physical id) pairs packed into 32-bit words.
 constexpr uint32_t kFusedIdBits = 16;
 constexpr int32_t kFusedIdMask = (1 << kFusedIdBits) - 1;
@@ -260,7 +260,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
             SortRanksByExcess(sourceOrder, rankLoads);
         }
-        if (redundant_ == 1 && minTokens_ >= 1) {
+        if ((Fused || redundant_ == 1) && minTokens_ >= 1) {
             PrepareTargetOrder(rankLoads);
         }
         PreSortExperts<Fused>(globalLoads, lower);
@@ -269,7 +269,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         AscendC::Duplicate(exported, 0, kMaxExperts);
-        if (redundant_ > 1) {
+        if (redundant_ > 1 && (!Fused || minTokens_ < 1)) {
             AscendC::Duplicate(occ, 0, 2 * kMaxExperts);
         }
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -760,7 +760,7 @@ private:
     __aicore__ inline void PrepareTargetOrder(const AscendC::LocalTensor<int32_t>& rankLoads)
     {
         auto sources = orderBuf_.Get<int32_t>();
-        // R1 reuses slack UB as immutable (load asc, rank asc on ties) order.
+        // The cursor search reuses slack UB as immutable (load asc, rank asc on ties) order.
         auto targets = slackBuf_.Get<int32_t>();
         uint32_t end = numRanks_;
         uint32_t out = 0;
@@ -898,11 +898,108 @@ private:
         }
     }
 
+    // Merge the sorted stream of unused receivers with ranks that still
+    // have both a free slot and enough spare capacity after a transfer.
+    // A partially filled receiver can be selected again only for a new
+    // expert. A second transfer of the same expert is possible only when
+    // the previous receiver exhausted its capacity.
+    __aicore__ inline bool TryThresholdMulti(int32_t threshold, int32_t& nXfer)
+    {
+        auto global = globalBuf_.Get<int32_t>();
+        auto loads = rankBuf_.Get<int32_t>();
+        auto sources = orderBuf_.Get<int32_t>();
+        auto targets = slackBuf_.Get<int32_t>();
+        auto sorted = sortedBuf_.Get<int32_t>();
+        auto remaining = excessBuf_.Get<int32_t>();
+        auto used = slotBuf_.Get<int32_t>();
+        auto experts = candidateExpertIdsBuf_.Get<int32_t>();
+        auto owners = workSBuf_.Get<int32_t>();
+        auto receivers = workTBuf_.Get<int32_t>();
+        auto amounts = workQBuf_.Get<int32_t>();
+        auto slots = workSlotBuf_.Get<int32_t>();
+        // The low bits break equal-slack ties in ascending rank order.
+        // At most 16 * 4096 * 8 assignments are visible to this search.
+        constexpr int32_t radix = static_cast<int32_t>(kMaxRanks);
+        constexpr int32_t last = radix - 1;
+        const int32_t minimum = minTokens_;
+        uint32_t cursor = 0;
+        int32_t partials = 0;
+        nXfer = 0;
+        for (uint32_t si = 0; si < numRanks_; ++si) {
+            const int32_t src = sources.GetValue(si);
+            int32_t excess = loads.GetValue(src) - threshold;
+            if (excess <= 0) {
+                break;
+            }
+            for (uint32_t ei = 0; ei < masters_ && excess > 0; ++ei) {
+                const int32_t expert = sorted.GetValue(src * masters_ + ei);
+                if (expert < 0) {
+                    break;
+                }
+                int32_t available = global.GetValue(expert) - 1;
+                while (available >= minimum && excess > 0) {
+                    int32_t key = 0;
+                    if (cursor < numRanks_) {
+                        const int32_t dst = targets.GetValue(cursor);
+                        const int32_t slack = threshold - loads.GetValue(dst);
+                        if (slack >= minimum) {
+                            key = slack * radix + last - dst;
+                        }
+                    }
+                    int32_t slot = 0;
+                    if (partials > 0 && remaining.GetValue(partials - 1) > key) {
+                        key = remaining.GetValue(--partials);
+                        slot = used.GetValue(last - (key & last));
+                    } else if (key != 0) {
+                        ++cursor;
+                    } else {
+                        return false;
+                    }
+                    const int32_t dst = last - (key & last);
+                    const int32_t slack = key / radix;
+                    const int32_t requested = excess > minimum ? excess : minimum;
+                    const int32_t cap = available < slack ? available : slack;
+                    const int32_t q = cap < requested ? cap : requested;
+                    if (nXfer >= static_cast<int32_t>(kMaxXfer)) {
+                        return false;
+                    }
+                    experts.SetValue(nXfer, expert);
+                    owners.SetValue(nXfer, src);
+                    receivers.SetValue(nXfer, dst);
+                    amounts.SetValue(nXfer, q);
+                    slots.SetValue(nXfer, slot);
+                    ++nXfer;
+                    available -= q;
+                    excess -= q;
+                    if (slot + 1 < static_cast<int32_t>(redundant_) && slack - q >= minimum) {
+                        used.SetValue(dst, slot + 1);
+                        key -= q * radix;
+                        int32_t j = partials++;
+                        while (j > 0 && remaining.GetValue(j - 1) > key) {
+                            remaining.SetValue(j, remaining.GetValue(j - 1));
+                            --j;
+                        }
+                        remaining.SetValue(j, key);
+                    }
+                }
+            }
+            if (excess > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     template <bool Fused>
     __aicore__ inline bool TryThreshold(int32_t threshold, int32_t& nXfer)
     {
         if (redundant_ == 1 && minTokens_ >= 1) {
             return TryThresholdR1<Fused>(threshold, nXfer);
+        }
+        if constexpr (Fused) {
+            if (minTokens_ >= 1) {
+                return TryThresholdMulti(threshold, nXfer);
+            }
         }
         auto globalLoads = globalBuf_.Get<int32_t>();
         auto rankLoads = rankBuf_.Get<int32_t>();

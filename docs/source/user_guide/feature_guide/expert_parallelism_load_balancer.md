@@ -43,6 +43,12 @@ two slots per rank respectively. The fused backend requires an equal
 positive count on all ranks and supports up to 64 slots across the
 group. The standalone HIXL backend requires one slot per rank.
 
+When a rank can hold several replicas, the threshold search merges
+two sets of receivers. It visits unused ranks in ascending load order
+and reinserts partially filled ranks by remaining capacity. Equal
+capacities prefer the lower rank. An expert needs another destination
+only after the current receiver is full.
+
 Each slot has its own resident tag, staging area and completion flag.
 Weights and scales stay in that layer's slots across steps. The planner
 can send different experts to the same rank, with at most one active copy of a
