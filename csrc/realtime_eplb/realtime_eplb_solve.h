@@ -1286,7 +1286,8 @@ private:
         auto colTile = colTileBuf_.Get<int32_t>();
         const bool sparseAllocation = Fused ||
                                       (numRanks_ == kSparseAllocationRanks && numExperts_ == kColTile && redundant_ == 1);
-        if (sparseAllocation) {
+        // Fused routing emits entries only for replicated experts.
+        if (sparseAllocation && !Fused) {
             // For nonnegative histogram counts, an expert with only its master
             // instance routes this source's entire count to that instance.
             // alloc0 is still zero from Process(); reuse the complete input
@@ -1321,20 +1322,51 @@ private:
                 uint32_t ei = visit;
                 if (sparseAllocation) {
                     const int32_t expert = bestE.GetValue(visit);
-                    bool seen = false;
-                    for (uint32_t previous = 0; previous < visit; ++previous) {
-                        if (bestE.GetValue(previous) == expert) {
-                            seen = true;
-                            break;
+                    if constexpr (!Fused) {
+                        bool seen = false;
+                        for (uint32_t previous = 0; previous < visit; ++previous) {
+                            if (bestE.GetValue(previous) == expert) {
+                                seen = true;
+                                break;
+                            }
                         }
-                    }
-                    if (seen) {
-                        continue;
+                        if (seen) {
+                            continue;
+                        }
                     }
                     ei = static_cast<uint32_t>(expert);
                 }
                 const uint32_t e = e0 + ei;
                 const int32_t count = nInst.GetValue(e);
+                if constexpr (Fused) {
+                    // Search emits one consecutive run per expert. For a single
+                    // replica, local rows fill first. The largest-remainder split
+                    // of the other rows reduces to one nearest-integer division.
+                    if (count == 2) {
+                        const int32_t owner = pid0.GetValue(e) / static_cast<int32_t>(physicalPerRank_);
+                        const int32_t peer = bestT.GetValue(visit);
+                        const int32_t mainQuota = quota0.GetValue(e);
+                        const int32_t spareQuota = bestQ.GetValue(visit);
+                        const int32_t rows = colTile.GetValue(sourceRank_ * rowStride + ei);
+                        int32_t main = 0;
+                        if (static_cast<int32_t>(sourceRank_) == owner) {
+                            main = rows < mainQuota ? rows : mainQuota;
+                        } else if (static_cast<int32_t>(sourceRank_) == peer) {
+                            main = rows > spareQuota ? rows - spareQuota : 0;
+                        } else if (rows > 0) {
+                            const int32_t a = mainQuota - colTile.GetValue(owner * rowStride + ei);
+                            const int32_t b = spareQuota - colTile.GetValue(peer * rowStride + ei);
+                            if (a > 0) {
+                                // Exact halves go to the lower rank, as below.
+                                const int32_t bias = (a + b - (owner > peer ? 1 : 0)) / 2;
+                                main = b > 0 ? (rows * a + bias) / (a + b) : rows;
+                            }
+                        }
+                        alloc0.SetValue(e, main);
+                        replicaAlloc.SetValue(visit, rows - main);
+                        continue;
+                    }
+                }
                 if (count == 1) {
                     const int32_t host = pid0.GetValue(e) / static_cast<int32_t>(physicalPerRank_);
                     const int32_t q = quota0.GetValue(e);
@@ -1370,7 +1402,9 @@ private:
                 hosts[0] = pid0.GetValue(e) / static_cast<int32_t>(physicalPerRank_);
                 quotasJ[0] = quota0.GetValue(e);
                 int32_t filled = 1;
-                for (int32_t i = 0; i < bestN && filled < count; ++i) {
+                const int32_t firstTransfer = Fused ? static_cast<int32_t>(visit) : 0;
+                const int32_t endTransfer = Fused ? firstTransfer + count - 1 : bestN;
+                for (int32_t i = firstTransfer; i < endTransfer && filled < count; ++i) {
                     if (bestE.GetValue(i) == static_cast<int32_t>(e)) {
                         hosts[filled] = bestT.GetValue(i);
                         quotasJ[filled] = bestQ.GetValue(i);
@@ -1437,11 +1471,14 @@ private:
                 }
                 alloc0.SetValue(e, myAlloc[0]);
                 int32_t slot = 1;
-                for (int32_t i = 0; i < bestN; ++i) {
+                for (int32_t i = firstTransfer; i < endTransfer; ++i) {
                     if (bestE.GetValue(i) == static_cast<int32_t>(e)) {
                         replicaAlloc.SetValue(i, myAlloc[slot]);
                         slot += 1;
                     }
+                }
+                if constexpr (Fused) {
+                    visit = static_cast<uint32_t>(endTransfer - 1);
                 }
             }
         }
