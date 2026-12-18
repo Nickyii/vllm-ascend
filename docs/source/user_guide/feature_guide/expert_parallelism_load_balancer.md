@@ -269,10 +269,12 @@ work, pending sends, weight residency and late projection work, using
 empirical coefficients. It favors full tiles while keeping at least one
 row on the primary and the configured minimum on each replica. Placement
 and quota adjustment share the same peak limit. Local rows are assigned
-first, then the remaining quota is apportioned by source. Integer rounding
-can shift the realized peak slightly. The planner preserves logical top-k
-choices and reuses device scratch space without adding a host wait or a
-weight slot.
+first, then the remaining quota is apportioned by source. When an expert
+has exactly one replica, the two-way split uses one rounded division with
+ties going to the lower rank. This applies even when each rank has room
+for several replicas. Integer rounding can shift the realized peak slightly.
+The planner preserves logical top-k choices and reuses device scratch
+space without adding a host wait or a weight slot.
 
 ```bash
 torchrun --nproc-per-node=16 tests/e2e/nightly/single_node/ops/test_realtime_mega_moe.py
@@ -294,6 +296,14 @@ For two slots per rank and a local capacity above 2048, append
 `--packed-int4 --shape 384 5120 4608 --topk 6 --wide-prefill --extended-prefill 2092 --spares 2`
 to the base command. The device test checks concurrent transfers into
 different slots on one rank and reuse of those slots on a later call.
+
+To drive every spare on the same receiver, append
+`--packed-int4 --shape 384 5120 4608 --topk 6 --wide-prefill --spares 4 --full-slot-check`
+to the base command. This EP16 test leaves the last rank without primary
+traffic and distributes extra routes across six other ranks. The test checks
+that every spare on the last rank receives routes, verifies the weights
+against their owners, then repeats the call with the resident weights.
+Use `--spares 3` to exercise three concurrent spares.
 
 The check compares valid outputs with native MegaMoE. The multi-slot
 reference reconstructs placement, quotas and per-source rounding on

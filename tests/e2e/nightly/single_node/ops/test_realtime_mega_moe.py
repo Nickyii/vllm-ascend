@@ -55,6 +55,13 @@ def logical_ids(m, rank, layout, hot):
     # A single hot expert, plus distinct round-robin background routes.
     experts = layout.ranks * layout.masters
     rows = torch.arange(m)[:, None] + m * rank
+    if hot == -101:
+        # Leave the last rank empty. Each of the first top-k owners gets
+        # one extra route per cycle. They can export distinct experts to
+        # the same destination without duplicating an expert on a token.
+        period = layout.ranks * layout.topk
+        position = (rows * layout.topk + torch.arange(layout.topk)) % period
+        return (position % (layout.ranks - 1) * layout.masters).int()
     if hot == -100:
         # Several equally busy experts at one source require two or more
         # distinct expert replicas on the same destination rank.
@@ -506,6 +513,7 @@ def main():
     parser.add_argument("--repetitions", type=int, default=12, help="Paired schedule samples per load pattern")
     parser.add_argument("--min-tokens", type=int, default=1024, help="Minimum rows assigned to a replica")
     parser.add_argument("--wide-prefill", action="store_true", help="Exercise W4A8 across the 1024-row boundary")
+    parser.add_argument("--full-slot-check", action="store_true", help="Exercise every spare on one EP16 rank")
     parser.add_argument("--extended-prefill", type=int, nargs="?", const=4096, help="Extended W4A8 local row capacity")
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
@@ -614,6 +622,10 @@ def main():
     )
     if layout.packed_int4:
         cases.extend([("shared_prefill", capacity, 0, True), ("shared_decode", 33, 0, False)])
+    if args.full_slot_check:
+        if world != 16 or layout.topk != 6 or capacity < 2048 or args.min_tokens != 1024:
+            parser.error("--full-slot-check uses EP16, top-k 6, 2048 rows and the default transfer minimum")
+        cases = [("slots", 2048, -101, True), ("slots_hit", 2048, -101, True)]
     for case, m, hot, prefill in cases:
         # A physical layer owns its own spare. Do not alias rows in this test.
         if case == "clamped" or case.startswith("shared"):
@@ -762,7 +774,9 @@ def main():
             if expert >= 0:
                 dst, slot = divmod(target, layout.spares)
                 assert results[dst]["spare_sha256"][slot] == results[expert // masters]["source_sha256"][expert]
-        if case in {"slots", "slots_hit"}:
+        if args.full_slot_check:
+            assert all(n > 0 for n in results[-1]["after"][masters:])
+        elif case in {"slots", "slots_hit"}:
             assert any(sum(n > 0 for n in row["after"][masters:]) >= 2 for row in results)
         if case == "slots_hit":
             assert torch.equal(tags, previous)
