@@ -148,6 +148,14 @@ When a source has too many cold destinations for the available transfer
 lanes, placement finishes the copies before dispatch and clears the
 pending send and receive state.
 
+On the non-batched A3 packed route, the matrix kernels stage five 256-wide
+K slices in each L1 buffer. This keeps the M and N tiles unchanged and
+leaves the INT8 shared projection on its original schedule.
+On verified A3 kernels without a rank mask, both vector subblocks have
+observed the same receive completion before unpermute. During packed
+prefill, both then process disjoint token rows. If the protocol or row
+partition headers differ, only the original consumer subblocks run it.
+
 The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
 experts per rank and top-k up to 8. The hidden size and combined gate/up
 widths must be multiples of 512. W8A8 supports up to 1024 rows per rank.

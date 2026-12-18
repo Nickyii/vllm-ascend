@@ -563,6 +563,52 @@ string(REPLACE "            PrepareSharedInput(params);"
 if(NOT entry MATCHES "params.pendingPlacement = pendingPlacement" OR NOT dispatch MATCHES "pendingPlacement->Run")
     message(FATAL_ERROR "Missing mixed shared projection overlap hooks")
 endif()
+# Five 256-wide K steps fit in each L1 buffer with packed INT4 operands.
+# Retain the original M/N tiling and the INT8 shared projection.
+string(REPLACE "    using L1TileShape ="
+    [=[    static constexpr bool deepPacked = isW4A8 && !IS_A2_ && !BatchedDispatch && !MASK_ROUTING_;
+    using L1TileShape =]=] entry "${entry}")
+string(REPLACE "std::conditional_t<isW4A8, GemmShape<128, 256, 1024>,"
+    "std::conditional_t<isW4A8, GemmShape<128, 256, deepPacked ? 1280 : 1024>," entry "${entry}")
+if(NOT entry MATCHES "deepPacked . 1280 : 1024" OR NOT entry MATCHES "bool deepPacked")
+    message(FATAL_ERROR "Cannot select the packed A3 projection's L1 depth")
+endif()
+# Both halves of the A3 V2 handshake wait for RECV_SYNC. Once it is
+# consumed, the signal producers can also reduce returned token rows.
+# Only the verified packed prefill path uses the wider row partition.
+set(_v2_sync "${_mega}/utils/hccl_shmem.hpp")
+set(_unpermute "${_mega}/unpermute/mc2_mega_moe_moe_token_unpermute.h")
+set(_unpermute_tiling "${_mega}/unpermute/mc2_mega_moe_moe_token_unpermute_tiling.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_v2_sync}" "${_unpermute}" "${_unpermute_tiling}")
+file(SHA256 "${_v2_sync}" _v2_sync_sha)
+file(SHA256 "${_unpermute}" _unpermute_sha)
+file(SHA256 "${_unpermute_tiling}" _unpermute_tiling_sha)
+if(_v2_sync_sha STREQUAL "74fcf529374bd40bd8b9cae9f650df02963dd4a2a28eddb3993d4202211b2fd1" AND
+   _unpermute_sha STREQUAL "58a076b62da76cb9d624cfa3d67820e9a18775634a559edb8ff78afb6543328a" AND
+   _unpermute_tiling_sha STREQUAL "7d16ea32ad406de0928d081783d4f99d4d58352f9b98ba9981802c3b8a2be53e")
+    string(REPLACE [=[                } else {
+                    UnpermuteRoutedChunk(params, chunkTokens, n2, topK, tokenBase, hidden, bs, coreNum / AIV_PER_AIC,
+                                         false);
+                }
+            }]=]
+        [=[                }
+            }
+            if constexpr (!DedupOn_) {
+                const bool fullTeam = std::is_same_v<ElementB, AscendC::int4b_t> &&
+                    !MASK_ROUTING && !BatchedDispatch && params.balanceActivation && maskBufferAddr == nullptr;
+                if (fullTeam || get_subblockid() != 0) {
+                    if (get_subblockid() == 0) {
+                        // Retire outbound status writes before reusing their UB.
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                    }
+                    UnpermuteRoutedChunk(params, chunkTokens, n2, topK, tokenBase, hidden, bs,
+                                         fullTeam ? coreNum : coreNum / AIV_PER_AIC, fullTeam);
+                }
+            }]=] dispatch "${dispatch}")
+    if(NOT dispatch MATCHES "fullTeam . coreNum : coreNum / AIV_PER_AIC")
+        message(FATAL_ERROR "Missing the packed post-sync unpermute hook")
+    endif()
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")
