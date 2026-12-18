@@ -140,6 +140,14 @@ They do not consume a routing slot or enter the placement histogram. Mixed
 W4A8/W8A8 execution requires the verified A3 dispatch schedule. Rebuild the
 operator and the host binding together when upgrading.
 
+During mixed W4A8/W8A8 prefill, the vector cores prepare the shared input
+and signal the Cube cores to start the local projection. The vector cores
+can then plan the routed experts while that projection runs. Both paths
+use the physical slot stride, with a zero count for an unused spare.
+When a source has too many cold destinations for the available transfer
+lanes, placement finishes the copies before dispatch and clears the
+pending send and receive state.
+
 The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
 experts per rank and top-k up to 8. The hidden size and combined gate/up
 widths must be multiples of 512. W8A8 supports up to 1024 rows per rank.

@@ -43,12 +43,15 @@ __aicore__ inline void RunRealtimeMegaMoe(
     using Kernel = MegaMoeImpl::MegaMoe<bfloat16_t, Weight, bfloat16_t, false, false, true, false>;
 #endif
     vllm_ascend::mega::Prologue plan;
+    // When the local shared projection leads, both sides agree on the
+    // physical stride before solve. An unused spare has a zero count.
+    const bool sharedLead = MixedShared && prefill != nullptr;
     if ASCEND_IS_AIV {
         plan.packed = Packed;
         auto info = LoadRealtimeTiling<MegaMoeTilingDataQuant>(tiling);
         plan.Init(context, ids, prefill, descriptors, workspace, tags, info.common, minTokens, epoch, offset);
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
-        plan.primaryLayout = !Indexed;
+        plan.primaryLayout = !Indexed && !sharedLead;
         // A mapped histogram describes the whole batch. Only reuse the
         // histogram and overlap transfers if all ranks execute one chunk.
         const auto chunkRows = Packed && !info.common.useBatchedDispatch
@@ -71,12 +74,18 @@ __aicore__ inline void RunRealtimeMegaMoe(
             plan.shardCounts = workspace + (1 << 19);
         }
 #endif
-        plan.Run();
+        if (!sharedLead) {
+            plan.Run();
+        }
     }
     Kernel op;
     bool primaryLayout = false;
 #ifdef VLLM_ASCEND_EPLB_DISPATCH_HOOK
-    if constexpr (!Indexed) {
+    if (sharedLead) {
+        if ASCEND_IS_AIV {
+            op.pendingPlacement = &plan;
+        }
+    } else if constexpr (!Indexed) {
         // AIC and AIV must agree on the physical stride before dispatch.
         // Reuse the completed transfer counter. All AIVs have crossed the
         // planning barrier, so the producer has already published this epoch.

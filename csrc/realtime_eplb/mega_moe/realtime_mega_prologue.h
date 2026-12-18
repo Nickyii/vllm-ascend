@@ -493,6 +493,11 @@ struct Prologue {
             Fence<HardEvent::S_MTE3>();
             DataCopy(Global<int32_t>(resident), tags, ranks);
         }
+        // A mixed shared projection can bind the placement object before
+        // Solve selects the synchronous fallback. It has no deferred copies
+        // or completion signals left for the dispatch loop.
+        fanout = 0;
+        receive = false;
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
     }

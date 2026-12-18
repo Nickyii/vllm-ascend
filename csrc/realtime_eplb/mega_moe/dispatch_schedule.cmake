@@ -544,6 +544,25 @@ if(NOT _num_tile_sites EQUAL 3 OR NOT dispatch MATCHES "GemmCoord RoutedTile")
     message(FATAL_ERROR "Packed tile schedule must cover both projections and their Combine consumer")
 endif()
 endif()
+# A local shared expert does not depend on placement. Release its first
+# projection on Cube before solving the routed layout on the vector cores.
+foreach(_field IN ITEMS entry dispatch)
+    string(REPLACE "vllm_ascend::mega::Prologue* placement{nullptr};"
+        "vllm_ascend::mega::Prologue* placement{nullptr};\n        vllm_ascend::mega::Prologue* pendingPlacement{nullptr};"
+        ${_field} "${${_field}}")
+endforeach()
+string(REPLACE "params.placement = placement;"
+    "params.placement = placement;\n        params.pendingPlacement = pendingPlacement;" entry "${entry}")
+string(REPLACE "            PrepareSharedInput(params);"
+    [=[            PrepareSharedInput(params);
+            if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && std::is_same_v<SharedElementB, int8_t>) {
+                if (params.pendingPlacement) {
+                    params.pendingPlacement->Run();
+                }
+            }]=] dispatch "${dispatch}")
+if(NOT entry MATCHES "params.pendingPlacement = pendingPlacement" OR NOT dispatch MATCHES "pendingPlacement->Run")
+    message(FATAL_ERROR "Missing mixed shared projection overlap hooks")
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")
