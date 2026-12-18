@@ -59,9 +59,10 @@ class RealtimeEplb:
         if not layers or not 0 < experts <= 896 or not 0 < ranks <= 64 or experts % ranks or ranks % 8:
             raise ValueError(f"Unsupported realtime kernel layout: {experts} experts over {ranks} ranks")
         masters = experts // ranks
+        slots = layers[0].local_num_experts
         for layer in layers:
-            if layer.local_num_experts != masters + 1 or layer.moe_config.num_logical_experts != experts:
-                raise ValueError("Realtime EPLB requires uniform, contiguous per-rank primaries and one spare")
+            if slots <= masters or layer.local_num_experts != slots or layer.moe_config.num_logical_experts != experts:
+                raise ValueError("Realtime EPLB requires uniform, contiguous per-rank primaries and spare slots")
             if layer.quant_type.name not in ("W4A8", "W8A8") or layer.mix_placement:
                 raise ValueError("Realtime EPLB requires separate W4A8 or W8A8 routed expert storage")
         return cls(group, layers, experts, options)
@@ -113,6 +114,8 @@ class RealtimeEplb:
         self.mega = None
         self.active_rows = None
         if not self.fused:
+            if self.slots != self.masters + 1:
+                raise ValueError("The separate HIXL transfer-plan kernel requires one spare per EP rank")
             self._init_transfers(group, layers)
         for index, layer in enumerate(layers):
             # Physical mapping is owned by one backend only.
@@ -358,6 +361,7 @@ class RealtimeEplb:
                 views[2][0].numel(),
                 sym.num_max_tokens_per_rank,
                 packed_int4=self.packed_int4,
+                spares=self.slots - self.masters,
             )
             self.mega = MegaMoeExecution(layout, len(self.resident), self.min_tokens, self.device)
             logger.info(

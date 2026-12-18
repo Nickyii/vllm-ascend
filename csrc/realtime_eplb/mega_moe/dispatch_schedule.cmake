@@ -67,14 +67,14 @@ string(REPLACE "syncgmm1Idx++;\n\n                prevGroupSum1 += currentM;"
 string(REPLACE "__aicore__ inline void Process();"
     "__aicore__ inline void Process();\n    vllm_ascend::mega::Prologue* placement{nullptr};"
     entry "${entry}")
-# Hide the unused trailing slot without touching the registered tensor lists.
-# The logical IDs are compact and the spare is last on every rank.
+# Hide unused trailing slots without touching the registered tensor lists.
+# The logical IDs are compact and all spares follow the primaries on each rank.
 string(REPLACE "    vllm_ascend::mega::Prologue* placement{nullptr};"
     [=[    vllm_ascend::mega::Prologue* placement{nullptr};
-    __aicore__ inline void UsePrimaryLayout()
+    __aicore__ inline void UsePrimaryLayout(uint32_t spares)
     {
-        --expertPerRank_;
-        --listLen_;
+        expertPerRank_ -= spares;
+        listLen_ -= spares;
         common_.expertPerRank = expertPerRank_;
         common_.listLen = listLen_;
         common_.moeExpertNum = expertPerRank_ * epWorldSize_;
@@ -91,11 +91,11 @@ endif()
 # per-rank count table is published. No extra cross-core fence is needed.
 foreach(_variable IN ITEMS dispatch entry)
     string(REPLACE "vllm_ascend::mega::Prologue* placement{nullptr};"
-        "vllm_ascend::mega::Prologue* placement{nullptr};\n        bool balanceActivation{false};"
+        "vllm_ascend::mega::Prologue* placement{nullptr};\n        bool balanceActivation{false};\n        uint32_t realtimeSpares{1};"
         ${_variable} "${${_variable}}")
 endforeach()
 string(REPLACE "params.placement = placement;"
-    "params.placement = placement;\n        params.balanceActivation = balanceActivation;" entry "${entry}")
+    "params.placement = placement;\n        params.balanceActivation = balanceActivation;\n        params.realtimeSpares = realtimeSpares;" entry "${entry}")
 string(REPLACE "params.epilogueGranularity" "realtimeBoundary_" dispatch "${dispatch}")
 string(REPLACE "uint16_t syncgmmIdx = 0;"
     "uint16_t syncgmmIdx = 0;\n    uint32_t realtimeBoundary_{0};" dispatch "${dispatch}")
@@ -343,7 +343,7 @@ string(REPLACE "    bool splitSpare_{false};" [=[    bool splitSpare_{false};
                 threshold = 8 * tile;
             }
             uint32_t prefix = first;
-            for (uint32_t g = 1; g + 1 < groups; ++g) {
+            for (uint32_t g = 1; g + p.realtimeSpares < groups; ++g) {
                 const uint32_t rows = cumsumMM.GetValue(base + g);
                 if (rows >= threshold) {
                     leadBase_ = prefix;

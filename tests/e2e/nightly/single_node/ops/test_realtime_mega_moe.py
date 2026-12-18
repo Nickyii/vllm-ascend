@@ -28,16 +28,16 @@ def make_views(shape, rank, device):
             raw = torch.randint(-128, 128, packed, generator=generator, dtype=torch.int8)
         else:
             raw = torch.randint(-4, 5, (shape.slots, *dims), generator=generator, dtype=torch.int8)
-        raw[-1].zero_()
+        raw[-shape.spares :].zero_()
         parts.append([torch_npu.npu_format_cast(w.to(device), 29) for w in raw])
     for n in (shape.width, shape.hidden):
         raw = torch.rand((shape.slots, n), generator=generator).mul_(0.002).add_(0.005)
-        raw[-1].zero_()
+        raw[-shape.spares :].zero_()
         parts.append(list(raw.view(torch.int32).long().to(device).unbind(0)))
     if shape.packed_int4:
         for n in (shape.width, shape.hidden):
             bias = torch.randn((shape.slots, n), generator=generator)
-            bias[-1].zero_()
+            bias[-shape.spares :].zero_()
             parts.append(list(bias.to(device).unbind(0)))
     return tuple(parts)
 
@@ -53,15 +53,19 @@ def row_digest(views, index):
 
 def logical_ids(m, rank, layout, hot):
     # A single hot expert, plus distinct round-robin background routes.
-    experts = layout.ranks * (layout.slots - 1)
+    experts = layout.ranks * layout.masters
     rows = torch.arange(m)[:, None] + m * rank
+    if hot == -100:
+        # Several equally busy experts at one source require two or more
+        # distinct expert replicas on the same destination rank.
+        return ((rows * layout.topk + torch.arange(layout.topk)) % layout.masters).int()
     if hot == -1:
         return ((rows + torch.arange(layout.topk)) % experts).int()
     if hot < -1:
         generator = torch.Generator().manual_seed(m * rank + 1)
         values = torch.rand((m, experts), generator=generator)
         # Four different owner ranks, with intermediate load skew.
-        values[:, : 4 * (layout.slots - 1) : layout.slots - 1] += -hot * 0.05
+        values[:, : 4 * layout.masters : layout.masters] += -hot * 0.05
         return values.topk(layout.topk, dim=-1).indices.int()
     rest = (rows * 7 + torch.arange(layout.topk - 1)) % (experts - 1)
     return torch.cat((torch.full_like(rows, hot), rest + (rest >= hot)), dim=1).int()
@@ -118,7 +122,7 @@ def packed_quota_reference(loads, layout, rank, result, tags, minimum):
     owners, experts, targets, quotas, after = remap_resident_hosts(result, tags, layout)
     primary = loads.sum(0).tolist()
     cold = [0] * layout.ranks
-    masters = layout.slots - 1
+    masters = layout.masters
     for src, e, dst, rows in zip(owners, experts, targets, quotas, strict=True):
         primary[e] -= rows
         cold[src] += int(tags[dst] != e)
@@ -141,12 +145,17 @@ def packed_quota_reference(loads, layout, rank, result, tags, minimum):
         after[d] += delta
         assert primary[e] > 0 and quotas[i] >= minimum and max(after) <= limit
     assert sum(primary) + sum(quotas) == int(loads.sum())
+    return apportion(loads, layout, rank, primary, experts, targets, quotas, [0] * len(targets))
+
+
+def apportion(loads, layout, rank, primary, experts, targets, quotas, spare_ids):
+    masters = layout.masters
     expected = torch.zeros((loads.shape[1], layout.ranks * layout.slots), dtype=torch.int64)
     for e, rows in enumerate(loads[rank].tolist()):
         owner = e // masters
         indexes = [j for j, v in enumerate(experts) if v == e]
         ranks = [owner] + [targets[j] for j in indexes]
-        places = [e + owner] + [(targets[j] + 1) * layout.slots - 1 for j in indexes]
+        places = [e + owner * layout.spares] + [targets[j] * layout.slots + masters + spare_ids[j] for j in indexes]
         if not indexes:
             expected[e, places[0]] = rows
             continue
@@ -173,24 +182,99 @@ def packed_quota_reference(loads, layout, rank, result, tags, minimum):
     return expected
 
 
+def multi_slot_reference(loads, layout, rank, tags, minimum):
+    """Independent CPU threshold search, hit-first placement and source quotas."""
+    m, r = layout.masters, layout.spares
+    totals = loads.sum(0).tolist()
+    before = [sum(totals[i : i + m]) for i in range(0, len(totals), m)]
+    peers = range(layout.ranks)
+
+    def solve(limit):
+        slack = [max(0, limit - value) for value in before]
+        occupied = [set() for _ in peers]
+        transfers = []
+        for src in sorted(peers, key=lambda s: (-before[s], s)):
+            excess = before[src] - limit
+            if excess <= 0:
+                continue
+            for e in sorted(range(src * m, (src + 1) * m), key=lambda idx: (-totals[idx], idx)):
+                available = totals[e] - 1
+                while available >= minimum and excess > 0:
+                    candidates = [
+                        t
+                        for t in peers
+                        if t != src and slack[t] >= minimum and len(occupied[t]) < r and e not in occupied[t]
+                    ]
+                    if not candidates:
+                        break
+                    dst = max(candidates, key=lambda t: slack[t])
+                    quota = min(available, slack[dst], max(minimum, excess))
+                    transfers.append((e, dst, quota))
+                    occupied[dst].add(e)
+                    slack[dst] -= quota
+                    excess -= quota
+                    available -= quota
+                if excess <= 0:
+                    slack[src] -= excess
+                    break
+            if excess > 0:
+                return None
+        return transfers
+
+    lower = max(1, int(torch.ceil(torch.tensor(sum(before) / layout.ranks) * 1.1)))
+    upper = max(before)
+    plan = solve(lower)
+    if plan is None:
+        lower += 1
+        plan = []
+        while lower <= upper:
+            mid = (lower + upper) // 2
+            proposal = solve(mid)
+            if proposal is None:
+                lower = mid + 1
+            else:
+                plan = proposal
+                upper = mid - 1
+
+    used = [set() for _ in peers]
+    slots = []
+    for expert, dst, quota in plan:
+        totals[expert] -= quota
+        prior = tags[dst * r : (dst + 1) * r]
+        hit = prior.index(expert) if expert in prior else None
+        slots.append(hit)
+        if hit is not None:
+            used[dst].add(hit)
+    for i, (_, dst, _) in enumerate(plan):
+        if slots[i] is None:
+            slots[i] = min(set(range(r)) - used[dst])
+            used[dst].add(slots[i])
+    experts, targets, quotas = zip(*plan, strict=True) if plan else ([], [], [])
+    return apportion(loads, layout, rank, totals, experts, targets, quotas, slots)
+
+
 def check_quota(m, layout, device, case, hot, valid, routed, logical, rank, previous, minimum):
     loads = []
-    masters = layout.slots - 1
+    masters = layout.masters
     for peer in range(layout.ranks):
         ids = logical_ids(m, peer, layout, hot)
         ids = ids[prefill_rows(m, case, peer, layout.ranks)]
         loads.append(torch.bincount(ids.flatten(), minlength=masters * layout.ranks))
-    loads = torch.stack(loads).int().to(device)
+    loads = torch.stack(loads).int()
+    destinations = layout.ranks * layout.slots
+    counts = torch.bincount(
+        (logical[valid] * destinations + routed[valid]).flatten(), minlength=loads.shape[1] * destinations
+    ).view(loads.shape[1], destinations)
+    if layout.spares > 1:
+        expected = multi_slot_reference(loads, layout, rank, previous.tolist(), minimum)
+        return int((expected != counts).sum())
+    loads = loads.to(device)
     stride = layout.ranks if layout.ranks % 16 == 0 else 32
     plan = torch.empty(3 * stride + 1, dtype=torch.int32, device=device)
     result = torch.ops._C_ascend.npu_realtime_eplb_solve_into_transfer_plan(loads, rank, 1.1, minimum, 1, plan)
     n = result[5].cpu().flatten()
     hosts = result[6].cpu()
     local = result[8].cpu()
-    destinations = layout.ranks * layout.slots
-    counts = torch.bincount(
-        (logical[valid] * destinations + routed[valid]).flatten(), minlength=n.numel() * destinations
-    ).view(n.numel(), destinations)
     if layout.packed_int4:
         expected = packed_quota_reference(loads.cpu(), layout, rank, result, previous.tolist(), minimum)
         return int((expected != counts).sum())
@@ -271,12 +355,15 @@ def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, pro
         impl.transfer_slices = slices
         # A tag reset alone leaves valid bytes for the next schedule.
         for column in views:
-            column[-1].zero_()
+            for row in column[-impl.layout.spares :]:
+                row.zero_()
         impl.tags[0].fill_(-1)
         y, counts = impl.run(0, sym, x, ids, scores, mask, active, views)
         actual = (y.cpu(), counts.cpu(), impl.tags[0].cpu())
-        if actual[2][rank] >= 0:
-            digest = row_digest(views, -1)
+        num_spares = impl.layout.spares
+        active_tags = actual[2][rank * num_spares : (rank + 1) * num_spares]
+        if any(active_tags >= 0):
+            digest = [row_digest(views, i - num_spares) for i, tag in enumerate(active_tags) if tag >= 0]
             if reference is None:
                 expected_digest = digest
             else:
@@ -335,6 +422,7 @@ def main():
     """Check the native result, then validate routing, quotas and the resident row on all peers."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--packed-int4", action="store_true")
+    parser.add_argument("--spares", type=int, default=1, help="Physical replica slots per EP rank")
     parser.add_argument("--topk", type=int, default=8)
     parser.add_argument("--ablate", action="store_true")
     parser.add_argument("--native-controls", action="store_true", help="Time native compact and spare layouts")
@@ -343,11 +431,16 @@ def main():
     parser.add_argument("--repetitions", type=int, default=12, help="Paired schedule samples per load pattern")
     parser.add_argument("--min-tokens", type=int, default=1024, help="Minimum rows assigned to a replica")
     parser.add_argument("--wide-prefill", action="store_true", help="Exercise W4A8 across the 1024-row boundary")
+    parser.add_argument("--extended-prefill", type=int, nargs="?", const=4096, help="Extended W4A8 local row capacity")
     parser.add_argument("--batch-sweep", action="store_true", help="Also measure partially filled prefill batches")
     parser.add_argument("--shape", type=int, nargs=3, metavar=("EXPERTS", "HIDDEN", "WIDTH"), default=(128, 4096, 3072))
     args = parser.parse_args()
+    if args.extended_prefill:
+        args.wide_prefill = True
     if args.wide_prefill and not args.packed_int4:
         parser.error("--wide-prefill requires --packed-int4")
+    if args.spares != 1 and args.native_controls:
+        parser.error("The compact native control requires one spare per rank")
     if args.packed_int4 and args.native_controls:
         parser.error("The indexed native controls require W8A8 routed experts")
     if args.min_tokens < 1:
@@ -364,9 +457,16 @@ def main():
     world = dist.get_world_size()
     experts, hidden, width = args.shape
     assert experts % world == 0
-    capacity = 2048 if args.wide_prefill else 1024
+    capacity = args.extended_prefill or (2048 if args.wide_prefill else 1024)
     layout = MegaMoeLayout(
-        world, experts // world + 1, args.topk, hidden, width, capacity, packed_int4=args.packed_int4
+        world,
+        experts // world + args.spares,
+        args.topk,
+        hidden,
+        width,
+        capacity,
+        packed_int4=args.packed_int4,
+        spares=args.spares,
     )
     sym = get_symm_buffer_for_mega_moe(
         group,
@@ -399,7 +499,7 @@ def main():
     views = make_views(layout, rank, device)
     if rank == 0:
         print("ready", impl.cores, layout, flush=True)
-    masters = layout.slots - 1
+    masters = layout.masters
     cases = [
         ("primary", 33, 0, False),
         ("cold", 512, 0, True),
@@ -413,6 +513,8 @@ def main():
         ("multi", capacity, -6, True),
         ("heavy", capacity, -12, True),
     ]
+    if layout.spares > 1 and masters >= layout.topk:
+        cases.extend([("slots", capacity, -100, True), ("slots_hit", capacity, -100, True)])
     if args.batch_sweep:
         # Compact primary-only dispatch must preserve decode and padding
         # counts when there is no placement but the global prefill mask is set.
@@ -420,6 +522,8 @@ def main():
         # Keep the same logical layer, skew generator and weights for the
         # small and large local batches. Layer zero owns the routed views.
         sizes = (1024, 1025, 1792) if args.wide_prefill else (256, 768, 1024)
+        if args.extended_prefill:
+            sizes = (2048, 2049, min(capacity, 3073))
         cases.extend(
             (f"sweep_{label}_{rows}", rows, bias, True)
             for label, bias in (("light", -2), ("multi", -6))
@@ -443,7 +547,7 @@ def main():
         x = torch.randn((m, layout.hidden), generator=gen).bfloat16().to(device)
         ids = logical_ids(m, rank, layout, hot)
         logical = ids.to(device)
-        primary = (ids + ids // masters).to(device)
+        primary = (ids + ids // masters * layout.spares).to(device)
         scores = torch.rand((m, layout.topk), generator=gen).softmax(-1).to(device)
         mask = torch.ones(m, dtype=torch.int8)
         if case in {"padded", "padded_primary"} and rank == world - 1:
@@ -471,6 +575,7 @@ def main():
                 layout,
                 width=width if case == "shared_independent" else layout.width,
                 slots=count + 1,
+                spares=1,
                 capacity=min(layout.capacity, 1024),
                 packed_int4=False,
             )
@@ -516,7 +621,10 @@ def main():
         valid = mask.cpu().bool()
         hosts = routed[valid] // layout.slots
         slots = routed[valid] % layout.slots
-        inverse = torch.where(slots == masters, tags[hosts.long()], hosts * masters + slots)
+        ticket = hosts * layout.spares + (slots - masters).clamp_min(0)
+        inverse = torch.where(slots >= masters, tags[ticket.long()], hosts * masters + slots)
+        local_tags = tags[rank * layout.spares : (rank + 1) * layout.spares]
+        digests = [row_digest(views, masters + i) if tag >= 0 else None for i, tag in enumerate(local_tags)]
         err = (out.cpu().float()[valid] - ref.cpu().float()[valid]).abs()
         expected = torch.bincount(routed[valid].flatten(), minlength=world * layout.slots).int().to(device)
         dist.all_reduce(expected)
@@ -528,9 +636,10 @@ def main():
             "mapped_wrong": int((inverse != ids[valid]).sum()),
             "decode_moved": int((routed[decode] != primary.cpu()[decode]).sum()),
             "count_errors": int((tokens.cpu() != expected).sum()),
-            "routes": int((slots == masters).sum()),
+            "routes": int((slots >= masters).sum()),
             "tags": tags.tolist(),
-            "resident_sha256": row_digest(views, -1) if tags[rank] >= 0 else None,
+            "resident_sha256": digests[0],
+            "spare_sha256": digests,
             "source_sha256": {
                 e: row_digest(views, e % masters) for e in set(tags.tolist()) if e >= 0 and e // masters == rank
             },
@@ -576,7 +685,12 @@ def main():
         assert all(r["tags"] == results[0]["tags"] for r in results)
         for target, expert in enumerate(results[0]["tags"]):
             if expert >= 0:
-                assert results[target]["resident_sha256"] == results[expert // masters]["source_sha256"][expert]
+                dst, slot = divmod(target, layout.spares)
+                assert results[dst]["spare_sha256"][slot] == results[expert // masters]["source_sha256"][expert]
+        if case in {"slots", "slots_hit"}:
+            assert any(sum(n > 0 for n in row["after"][masters:]) >= 2 for row in results)
+        if case == "slots_hit":
+            assert torch.equal(tags, previous)
         assert sum(sum(r["before"]) for r in results) == sum(sum(r["after"]) for r in results)
         expect_replica = prefill and case not in {"even", "under_minimum", "mixed_primary", "padded_primary"}
         if not case.startswith("sweep_"):

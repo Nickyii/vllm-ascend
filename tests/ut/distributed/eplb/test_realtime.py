@@ -33,6 +33,32 @@ def test_realtime_mega_moe_rejects_unsupported_parallel_layouts(mode):
         lora_config=None,
     )
     _validate_realtime_eplb_config(config)
+    parallel = config.parallel_config
+    parallel.tensor_parallel_size, parallel.data_parallel_size = 4, 4
+    _validate_realtime_eplb_config(config)
+    parallel.tensor_parallel_size, parallel.prefill_context_parallel_size = 1, 4
+    _validate_realtime_eplb_config(config)
+    config.additional_config["enable_fused_mc2"] = 0
+    with pytest.raises(ValueError, match="PCP"):
+        _validate_realtime_eplb_config(config)
+    config.additional_config["enable_fused_mc2"] = mode
+    parallel.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP"):
+        _validate_realtime_eplb_config(config)
+    parallel.decode_context_parallel_size = 1
+    parallel.tensor_parallel_size, parallel.prefill_context_parallel_size, parallel.data_parallel_size = 8, 1, 2
+    for count in (32, 48, 64):
+        config.parallel_config.eplb_config.num_redundant_experts = count
+        _validate_realtime_eplb_config(config)
+    for count in (0, 15, 24, 80):
+        config.parallel_config.eplb_config.num_redundant_experts = count
+        with pytest.raises(ValueError, match="spare"):
+            _validate_realtime_eplb_config(config)
+    config.parallel_config.eplb_config.num_redundant_experts = 32
+    config.additional_config["enable_fused_mc2"] = 0
+    with pytest.raises(ValueError, match="HIXL"):
+        _validate_realtime_eplb_config(config)
+    config.additional_config["enable_fused_mc2"] = mode
     config.parallel_config.data_parallel_size = 3
     config.parallel_config.eplb_config.num_redundant_experts = 24
     with pytest.raises(ValueError, match="EP8 or EP16"):
@@ -221,19 +247,27 @@ def test_realtime_megamoe_window_and_descriptor_limits():
         MegaMoeLayout(16, 34, 4, 1024, 1024, 64)
 
 
-@pytest.mark.parametrize("capacity", [1025, 1536, 2048])
+@pytest.mark.parametrize("capacity", [1025, 1536, 2048, 2049, 3073, 4096])
 def test_packed_prefill_capacity_is_separate_from_int8(capacity):
     from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
 
     shape = (16, 25, 6, 5120, 4608)
     layout = MegaMoeLayout(*shape, capacity, packed_int4=True)
     assert layout.workspace_bytes >= capacity * 16 * 6 * (6 * layout.hidden + 8)
+    if capacity > 2048:
+        first = MegaMoeLayout(*shape, 2048, packed_int4=True)
+        delta = (capacity - first.capacity) * layout.ranks * layout.topk
+        assert layout.workspace_bytes - first.workspace_bytes >= delta * (6 * layout.hidden + 8)
+        shared = MegaMoeLayout(*shape, capacity, shared_count=1, shared_width=4608, packed_int4=True)
+        assert shared.workspace_bytes - layout.workspace_bytes >= capacity * (7 * layout.hidden + 2304 + 8)
     payload = capacity * layout.topk * (layout.hidden * 3 + 516)
     assert layout.window_offset >= 10 * 1024**2 + payload
     with pytest.raises(ValueError, match="1024 rows"):
         MegaMoeLayout(*shape, capacity)
-    with pytest.raises(ValueError, match="2048 rows"):
-        MegaMoeLayout(*shape, 2049, packed_int4=True)
+    with pytest.raises(ValueError, match="overflow"):
+        MegaMoeLayout(16, 25, 8, 8192, 4608, 4096, packed_int4=True)
+    with pytest.raises(ValueError, match="4096 rows"):
+        MegaMoeLayout(*shape, 4097, packed_int4=True)
 
 
 def test_packed_megamoe_spare_carries_both_compensation_vectors():
@@ -303,3 +337,39 @@ def test_realtime_megamoe_shared_activation_and_buffer_contract(packed):
         layout.bind_shared({**shared, "shared_l1_weights_sf": None}, {})
     with pytest.raises(ValueError, match="Unexpected"):
         layout.bind_shared({**shared, "shared_l2_weights_sf": [torch.empty(512, dtype=torch.int64)]}, {})
+
+
+@pytest.mark.parametrize("ranks, spares", [(8, 2), (8, 8), (16, 1), (16, 2), (16, 3), (16, 4)])
+def test_mega_moe_spare_capacity(ranks, spares):
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    layout = MegaMoeLayout(ranks, 24 + spares, 6, 5120, 4608, 1024, packed_int4=True, spares=spares)
+    assert layout.masters == 24
+    assert layout.required_window_bytes - layout.window_offset == (2 << 20) + spares * sum(layout.view_sizes)
+    for bad in (0, 64 // ranks + 1, layout.slots):
+        with pytest.raises(ValueError, match="spare"):
+            MegaMoeLayout(ranks, layout.slots, 6, 5120, 4608, 1024, packed_int4=True, spares=bad)
+
+
+@pytest.mark.parametrize(
+    "scheduled, lengths, starts, expected",
+    [
+        ([1, 3, 2], [5, 20, 20], [5, 2, 18], [0, 1, 1, 1, 1, 1, 0, 0]),
+        ([3, 1], [7, 11], [5, 11], [1, 1, 0, 0, 0, 0, 0, 0]),
+        ([0], [16], [0], [0] * 8),
+    ],
+)
+def test_mega_moe_uses_local_pcp_segments(scheduled, lengths, starts, expected):
+    runtime = RealtimeEplb.__new__(RealtimeEplb)
+    runtime.fused, runtime.min_tokens, runtime.tp_rank = True, 1024, 0
+    runtime.one_source_group = False
+    runtime._masks = {}
+    runtime.set_batch_prefill_mask(scheduled, lengths, starts, len(expected), "cpu")
+    ids = torch.zeros((len(expected), 2), dtype=torch.int32)
+    kind = SimpleNamespace(name="FUSED_MC2")
+    result, counts = runtime.route(0, ids, len(expected), len(expected), False, kind, None, False, False, None)
+    assert result is ids and counts is None
+    assert runtime.active_rows.tolist() == expected
+    runtime.set_batch_dummy()
+    runtime.route(0, ids, len(expected), len(expected), False, kind, None, False, False, None)
+    assert runtime.active_rows.tolist() == [0] * len(expected)

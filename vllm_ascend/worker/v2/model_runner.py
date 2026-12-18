@@ -1266,7 +1266,7 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
-        if self.eplb.realtime is not None:
+        if self.eplb.realtime is not None and self.pcp_manager is None:
             self.eplb.realtime.set_batch_prefill_mask(
                 num_scheduled_tokens_np,
                 batch_req_state.prefill_len_np,
@@ -1388,6 +1388,16 @@ class NPUModelRunner(GPUModelRunner):
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+            if self.eplb.realtime is not None:
+                # PCP can reorder segments, shard one-token tails and pad empty
+                # peers. Use exactly the local segments sent to the MoE router.
+                self.eplb.realtime.set_batch_prefill_mask(
+                    input_batch.num_scheduled_tokens,
+                    input_batch.prefill_len_np,
+                    input_batch.num_computed_prefill_tokens_np,
+                    input_batch.num_tokens_after_padding,
+                    self.device,
+                )
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)

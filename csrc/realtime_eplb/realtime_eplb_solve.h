@@ -31,7 +31,7 @@ constexpr uint32_t kRankBatch = 16;
 // by (exclusive local end, physical id) pairs packed into 32-bit words.
 constexpr uint32_t kFusedIdBits = 16;
 constexpr int32_t kFusedIdMask = (1 << kFusedIdBits) - 1;
-static_assert(512 + 2 * 16 <= kMaxExperts);
+static_assert(512 + 2 * kMaxXfer <= kMaxExperts);
 static_assert(512 * 16 <= kColTile * kMaxRanks);
 // First sparse-allocation specialization: the complete production input tile
 // remains in colTileBuf_ until DecomposeLocal. Other shapes retain the old path.
@@ -86,10 +86,10 @@ public:
 
         loadsGm_.SetGlobalBuffer((__gm__ int32_t*)loads, numRanks * numExperts);
         nTransfersGm_.SetGlobalBuffer((__gm__ int32_t*)nTransfers, 1);
-        xferExpertGm_.SetGlobalBuffer((__gm__ int32_t*)xferExpert, numRanks);
-        xferSrcGm_.SetGlobalBuffer((__gm__ int32_t*)xferSrc, numRanks);
-        xferTgtGm_.SetGlobalBuffer((__gm__ int32_t*)xferTgt, numRanks);
-        xferQuotaGm_.SetGlobalBuffer((__gm__ int32_t*)xferQuota, numRanks);
+        xferExpertGm_.SetGlobalBuffer((__gm__ int32_t*)xferExpert, numRanks * redundant_);
+        xferSrcGm_.SetGlobalBuffer((__gm__ int32_t*)xferSrc, numRanks * redundant_);
+        xferTgtGm_.SetGlobalBuffer((__gm__ int32_t*)xferTgt, numRanks * redundant_);
+        xferQuotaGm_.SetGlobalBuffer((__gm__ int32_t*)xferQuota, numRanks * redundant_);
         nInstGm_.SetGlobalBuffer((__gm__ int32_t*)nInst, numExperts);
         physicalIdsGm_.SetGlobalBuffer((__gm__ int32_t*)physicalIds, numExperts * numRanks);
         quotasGm_.SetGlobalBuffer((__gm__ int32_t*)quotas, numExperts * numRanks);
@@ -323,7 +323,7 @@ public:
         if constexpr (Fused) {
             for (int32_t i = 0; i < bestN; ++i) {
                 const int32_t e = bestE.GetValue(i);
-                pid0.SetValue(e, e + bestS.GetValue(i));
+                pid0.SetValue(e, e + bestS.GetValue(i) * static_cast<int32_t>(redundant_));
             }
         } else {
             for (uint32_t e = 0; e < numExperts_; ++e) {
@@ -359,14 +359,22 @@ public:
         auto replicaPid = workSBuf_.Get<int32_t>();
         if constexpr (Fused) {
             if (resident != nullptr && bestN > 0) {
-                const int32_t limit = ReuseResidentTargets(resident, bestN);
-                BalancePackedRows(bestN, limit);
+                if (redundant_ == 1) {
+                    const int32_t limit = ReuseResidentTargets(resident, bestN);
+                    BalancePackedRows(bestN, limit);
+                } else {
+                    MatchResidentSlots(resident, bestN);
+                }
             }
         }
         DecomposeLocal<Fused>(nInst, pid0, quota0, alloc0, bestE, bestT, bestQ, replicaAlloc, bestN);
         for (int32_t i = 0; i < bestN; ++i) {
             replicaPid.SetValue(i, bestT.GetValue(i) * static_cast<int32_t>(physicalPerRank_) +
                                        static_cast<int32_t>(masters_) + bestSlot.GetValue(i));
+            if constexpr (Fused) {
+                // Keep rank IDs until source-local quota decomposition is complete.
+                bestT.SetValue(i, bestT.GetValue(i) * static_cast<int32_t>(redundant_) + bestSlot.GetValue(i));
+            }
         }
 
         auto after = afterBuf_.Get<int32_t>();
@@ -386,7 +394,7 @@ public:
 
         uint32_t routeWords = numExperts_;
         if constexpr (Fused) {
-            // R=1 probes visit each expert once. All of its destinations
+            // Threshold search visits each expert once. All its destinations
             // are contiguous. Keep single-instance experts implicit.
             int32_t end = 0;
             for (int32_t i = 0; i < bestN; ++i) {
@@ -436,6 +444,52 @@ public:
     }
 
 private:
+    // Multiple transfers can target a rank. Reserve all hits before placing
+    // misses so a cold transfer cannot evict a later hit from this plan.
+    __aicore__ inline void MatchResidentSlots(GM_ADDR resident, int32_t count)
+    {
+        auto tags = candidateExpertIdsBuf_.Get<int32_t>();
+        auto used = slotBuf_.Get<int32_t>();
+        auto slots = bestSlotBuf_.Get<int32_t>();
+        auto targets = bestTBuf_.Get<int32_t>();
+        auto experts = bestEBuf_.Get<int32_t>();
+        AscendC::GlobalTensor<int32_t> saved;
+        saved.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(resident));
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::DataCopy(tags, saved, numRanks_ * redundant_);
+        for (uint32_t r = 0; r < numRanks_; ++r) {
+            used.SetValue(r, 0);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t rank = targets.GetValue(i);
+            const int32_t expert = experts.GetValue(i);
+            slots.SetValue(i, -1);
+            for (uint32_t slot = 0; slot < redundant_; ++slot) {
+                if (tags.GetValue(rank * redundant_ + slot) == expert) {
+                    slots.SetValue(i, slot);
+                    used.SetValue(rank, used.GetValue(rank) | (1U << slot));
+                    break;
+                }
+            }
+        }
+        for (int32_t i = 0; i < count; ++i) {
+            if (slots.GetValue(i) >= 0) {
+                continue;
+            }
+            const int32_t rank = targets.GetValue(i);
+            const uint32_t mask = used.GetValue(rank);
+            uint32_t slot = 0;
+            while ((mask & (1U << slot)) != 0) {
+                ++slot;
+            }
+            slots.SetValue(i, slot);
+            used.SetValue(rank, mask | (1U << slot));
+        }
+    }
+
     // Remap before assigning individual sources. Every EP rank uses the
     // same per-layer tags. Fill the original peak first. Remapping and
     // quota correction share one upper bound throughout.
@@ -754,6 +808,11 @@ private:
             const uint32_t first = static_cast<uint32_t>(source) * masters_;
             for (uint32_t ei = 0; ei < masters_; ++ei) {
                 const int32_t expert = sorted.GetValue(first + ei);
+                if constexpr (Fused) {
+                    if (expert < 0) {
+                        break;
+                    }
+                }
                 while (excess.GetValue(source) > 0) {
                     const int32_t available = globalLoads.GetValue(expert) - exported.GetValue(expert) - 1;
                     if (available < minTokens_) {

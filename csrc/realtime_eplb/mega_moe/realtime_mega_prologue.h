@@ -8,7 +8,7 @@ namespace vllm_ascend::mega {
 using namespace AscendC;
 
 constexpr uint32_t kDescriptorBytes = 512;
-constexpr uint32_t kPackedChunk = 2048;
+constexpr uint32_t kPackedChunk = 4096;
 constexpr uint32_t kCopyTile = 32 * 1024;
 constexpr uint32_t kPhaseBytes = 1 << 20;
 constexpr uint32_t kCacheLine = 64;
@@ -73,7 +73,7 @@ struct Prologue {
     uint32_t lane, lanes, rank, ranks, rows, topK, experts, masters, hidden, width;
     uint32_t begin, end, minTokens;
     uint64_t epoch, windowOffset;
-    uint32_t slices{0}, fanout{0};
+    uint32_t slices{0}, fanout{0}, spares{1}, incomingMask{0};
     bool packed{false};
     bool receive{false};
     bool primaryLayout{false};
@@ -94,9 +94,14 @@ struct Prologue {
     __gm__ int32_t* physical;
     __gm__ int32_t* allocation;
 
+    __aicore__ inline uint32_t PlanStride() const
+    {
+        return spares == 1 ? kControlStride : kMaxXfer;
+    }
+
     __aicore__ inline void Init(GM_ADDR context, GM_ADDR logical, GM_ADDR active, GM_ADDR lists,
                                 GM_ADDR scratch, GM_ADDR tags, const MegaMoeA2A3TilingData& t,
-                                uint32_t minimum, uint64_t step, uint64_t offset)
+                                uint32_t minimum, uint64_t step, uint64_t offset, uint32_t spareCount)
     {
         peers.initShmem(reinterpret_cast<__gm__ Mc2Aclnn::Mc2MoeContext*>(context));
         rank = peers.Rank();
@@ -107,7 +112,8 @@ struct Prologue {
         topK = t.topK;
         hidden = t.K;
         width = t.N;
-        masters = t.expertPerRank - 1;
+        spares = spareCount;
+        masters = t.expertPerRank - spares;
         experts = masters * ranks;
         minTokens = minimum;
         epoch = step;
@@ -125,12 +131,14 @@ struct Prologue {
         begin = shard * batch + (shard < extra ? shard : extra);
         end = lane < first ? 0 : begin + batch + (shard < extra);
         mapped = scratch;
-        partial = scratch + (1 << 16);
+        // 4096 rows * 8 routes, followed by 64 * 512 partial counts.
+        // Each region uses at most 128 KiB before the plan at 256 KiB.
+        partial = scratch + (1 << 17);
         count = reinterpret_cast<__gm__ int32_t*>(scratch + (1 << 18));
-        expert = count + kControlStride;
-        src = expert + kControlStride;
-        dst = src + kControlStride;
-        instances = count + 8 * kControlStride;
+        expert = count + PlanStride();
+        src = expert + PlanStride();
+        dst = src + PlanStride();
+        instances = count + 8 * PlanStride();
         physical = instances + experts;
         allocation = physical + 2 * experts * ranks;
     }
@@ -138,6 +146,13 @@ struct Prologue {
     __aicore__ inline GM_ADDR Window(uint32_t peer)
     {
         return peers(peer) + windowOffset;
+    }
+
+    // Each (peer, spare) has an independent ready flag and staging area.
+    __aicore__ inline __gm__ int64_t* ReadyFlag(uint32_t ticket)
+    {
+        return reinterpret_cast<__gm__ int64_t*>(Window(ticket / spares) +
+                                                (kControlStride + ticket % spares) * kCacheLine);
     }
 
     __aicore__ inline void Rendezvous(uint32_t phase)
@@ -217,10 +232,10 @@ struct Prologue {
     {
         TPipe pipe;
         RealtimeEplbSolve solver(&pipe);
-        solver.Init(Loads(rank), count, expert, src, dst, dst + kControlStride, instances, physical,
-                    physical + experts * ranks, allocation, dst + 2 * kControlStride, dst + 3 * kControlStride,
-                    dst + 4 * kControlStride, ranks, experts, rank, 1100, minTokens, 1);
-        solver.Process<true>(packed ? resident : nullptr);
+        solver.Init(Loads(rank), count, expert, src, dst, dst + PlanStride(), instances, physical,
+                    physical + experts * ranks, allocation, dst + 2 * PlanStride(), dst + 3 * PlanStride(),
+                    dst + 4 * PlanStride(), ranks, experts, rank, 1100, minTokens, spares);
+        solver.Process<true>((packed || spares > 1) ? resident : nullptr);
         PipeBarrier<PIPE_ALL>();
         gm_dcci(count);
         pipe.Destroy();
@@ -245,10 +260,10 @@ struct Prologue {
         auto pending = Local<int32_t>(12288, 1024);
         auto prefix = Local<int32_t>(16384, lanes * experts);
         auto totals = Local<int32_t>(kTotals, ranks * experts);
-        auto bins = Local<int32_t>(kBins, experts + ranks);
+        auto bins = Local<int32_t>(kBins, experts + ranks * spares);
         auto valid = Local<uint8_t>(kValid, 1024);
         if (shardCounts != nullptr) {
-            Duplicate(bins, 0, experts + ranks);
+            Duplicate(bins, 0, experts + ranks * spares);
             if (xMask != nullptr) {
                 EplbCopyU8Gm2Ub(valid, Global<uint8_t>(xMask)[begin], end - begin);
             }
@@ -269,7 +284,7 @@ struct Prologue {
                 if (e >= experts) {
                     continue;
                 }
-                const uint32_t primary = e + e / masters;
+                const uint32_t primary = e + e / masters * spares;
                 routes.SetValue(pos, primary);
                 // Keep the original logical histogram alive until the global
                 // decision. Mixed shards may have valid decode rows that did
@@ -291,11 +306,11 @@ struct Prologue {
 
     __aicore__ inline void FinishRoutes(uint32_t size)
     {
-        const uint32_t width = primaryLayout ? experts : experts + ranks;
-        auto bins = Local<int32_t>(kBins, experts + ranks);
+        const uint32_t width = primaryLayout ? experts : experts + ranks * spares;
+        auto bins = Local<int32_t>(kBins, experts + ranks * spares);
         if (end == begin) {
             if (shardCounts != nullptr && lane > 0) {
-                Duplicate(bins, 0, experts + ranks);
+                Duplicate(bins, 0, experts + ranks * spares);
                 Fence<HardEvent::V_MTE3>();
                 DataCopy(Global<int32_t>(shardCounts)[(lane - 1) * width], bins, width);
                 PipeBarrier<PIPE_ALL>();
@@ -306,7 +321,7 @@ struct Prologue {
         if (size != 0) {
             auto pending = Local<int32_t>(12288, 1024);
             auto prefix = Local<int32_t>(16384, lanes * experts);
-            const uint32_t words = experts + 2 * ranks;
+            const uint32_t words = experts + 2 * ranks * spares;
             auto table = Local<int32_t>(kTotals, words);
             DataCopy(table, Global<int32_t>(reinterpret_cast<GM_ADDR>(instances)), words);
             Fence<HardEvent::MTE2_S>();
@@ -320,8 +335,8 @@ struct Prologue {
                 const int32_t pos = prefix.GetValue(e);
                 prefix.SetValue(e, pos + 1);
                 for (uint32_t j = start; j < words; ++j) {
-                    const int32_t entry = table.GetValue(j);
-                    if (pos < (entry >> kFusedIdBits)) {
+                    const uint32_t entry = static_cast<uint32_t>(table.GetValue(j));
+                    if (static_cast<uint32_t>(pos) < (entry >> kFusedIdBits)) {
                         const uint32_t item = record & kFusedIdMask;
                         const uint32_t dest = entry & kFusedIdMask;
                         if (shardCounts != nullptr && j != start &&
@@ -357,7 +372,7 @@ struct Prologue {
         for (uint32_t i = 0; i < size; ++i) {
             const uint32_t e = routes.GetValue(i);
             if (e < experts) {
-                routes.SetValue(i, e + e / masters);
+                routes.SetValue(i, e + e / masters * spares);
             }
         }
         FinishRoutes(0);
@@ -393,12 +408,14 @@ struct Prologue {
         Fence<HardEvent::MTE3_MTE2>();
     }
 
-    __aicore__ inline void CopyExpert(uint32_t index, uint32_t peer, bool push, uint32_t worker, uint32_t group)
+    __aicore__ inline void CopyExpert(uint32_t index, uint32_t peer, bool push, uint32_t worker,
+                                      uint32_t group, uint32_t stage)
     {
-        GM_ADDR slot = Window(peer) + kPhaseBytes;
         // Each packed byte holds two INT4 values. The two FP32 bias
         // vectors must become visible with the weights and INT64 scales.
         const uint32_t first = packed ? hidden * width / 2 : hidden * width;
+        const uint32_t stride = first + first / 2 + (width + hidden) * (packed ? 12 : 8);
+        GM_ADDR slot = Window(peer) + kPhaseBytes + static_cast<uint64_t>(stage) * stride;
         uint32_t sizes[6] = {first, first / 2, width * 8, hidden * 8, width * 4, hidden * 4};
         for (uint32_t i = 0; i < (packed ? 6U : 4U); ++i) {
             GM_ADDR row = GetTensorAddr<uint8_t>(index, descriptors + i * kDescriptorBytes);
@@ -409,10 +426,10 @@ struct Prologue {
 
     __aicore__ inline void Move()
     {
-        auto plan = Local<int32_t>(86016, kControlStride * 4);
-        auto tags = Local<int32_t>(69632, ranks);
-        auto send = Local<int32_t>(70016, ranks);
-        DataCopy(tags, Global<int32_t>(resident), ranks);
+        auto plan = Local<int32_t>(86016, PlanStride() * 4);
+        auto tags = Local<int32_t>(69632, ranks * spares);
+        auto send = Local<int32_t>(70016, ranks * spares);
+        DataCopy(tags, Global<int32_t>(resident), ranks * spares);
         Fence<HardEvent::MTE2_S>();
         int32_t transfers = plan.GetValue(0);
         bool changed = false;
@@ -421,9 +438,9 @@ struct Prologue {
         // Count cold sends only. This array is private to each AIV.
         uint32_t coldPerOwner[kControlStride] = {};
         for (int32_t i = 0; i < transfers; ++i) {
-            int32_t e = plan.GetValue(kControlStride + i);
-            uint32_t owner = plan.GetValue(2 * kControlStride + i);
-            uint32_t target = plan.GetValue(3 * kControlStride + i);
+            int32_t e = plan.GetValue(PlanStride() + i);
+            uint32_t owner = plan.GetValue(2 * PlanStride() + i);
+            uint32_t target = plan.GetValue(3 * PlanStride() + i);
             if (tags.GetValue(target) != e) {
                 changed = true;
                 if (slices && ++coldPerOwner[owner] * kMinPeerWriters > lanes - ranks) {
@@ -432,7 +449,10 @@ struct Prologue {
                 if (owner == rank) {
                     send.SetValue(fanout++, i);
                 }
-                receive |= target == rank;
+                if (target / spares == rank) {
+                    receive = true;
+                    incomingMask |= 1U << (target % spares);
+                }
                 tags.SetValue(target, e);
             }
         }
@@ -440,14 +460,14 @@ struct Prologue {
             // Capture the plan in per-core scalars before native dispatch
             // reuses UB. Only the first EP lanes fetch per-source tokens.
             if (lane < fanout) {
-                notifyTarget = plan.GetValue(3 * kControlStride + send.GetValue(lane));
+                notifyTarget = plan.GetValue(3 * PlanStride() + send.GetValue(lane));
             }
             if (lane >= ranks && fanout != 0) {
                 const uint32_t worker = lane - ranks;
                 const uint32_t link = worker % fanout;
                 const uint32_t index = send.GetValue(link);
-                sendExpert = plan.GetValue(kControlStride + index) % masters;
-                sendTarget = plan.GetValue(3 * kControlStride + index);
+                sendExpert = plan.GetValue(PlanStride() + index) % masters;
+                sendTarget = plan.GetValue(3 * PlanStride() + index);
                 stripeId = worker / fanout;
                 stripeSize = (lanes - ranks + fanout - 1 - link) / fanout;
             }
@@ -457,7 +477,7 @@ struct Prologue {
             SyncAll<true>();
             if (lane == 0 && changed) {
                 Fence<HardEvent::S_MTE3>();
-                DataCopy(Global<int32_t>(resident), tags, ranks);
+                DataCopy(Global<int32_t>(resident), tags, ranks * spares);
             }
             PipeBarrier<PIPE_ALL>();
             return;
@@ -465,39 +485,43 @@ struct Prologue {
         if (fanout != 0) {
             // Stripe the AIVs over outgoing links, including remainders
             // when the number of lanes is not a multiple of the fan-out.
-            uint32_t link = lane % fanout;
-            uint32_t index = send.GetValue(link);
-            uint32_t e = plan.GetValue(kControlStride + index);
-            uint32_t target = plan.GetValue(3 * kControlStride + index);
-            CopyExpert(e % masters, target, true, lane / fanout, (lanes + fanout - link - 1) / fanout);
+            for (uint32_t link = lane % fanout; link < fanout; link += lanes) {
+                const uint32_t index = send.GetValue(link);
+                const uint32_t e = plan.GetValue(PlanStride() + index);
+                const uint32_t target = plan.GetValue(3 * PlanStride() + index);
+                const uint32_t team = fanout > lanes ? 1U : (lanes + fanout - link - 1) / fanout;
+                CopyExpert(e % masters, target / spares, true, lane / fanout, team, target % spares);
+            }
         }
         // No lane may publish updated tags before all lanes have read the
         // old vector. Release only the receivers whose weights changed.
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
-        if (lane < fanout) {
-            uint32_t target = plan.GetValue(3 * kControlStride + send.GetValue(lane));
-            auto flag = reinterpret_cast<__gm__ int64_t*>(Window(target) + kControlStride * kCacheLine);
+        for (uint32_t i = lane; i < fanout; i += lanes) {
+            auto flag = ReadyFlag(plan.GetValue(3 * PlanStride() + send.GetValue(i)));
             gm_store(flag, static_cast<int64_t>(epoch));
             gm_dcci(flag);
         }
-        if (receive) {
+        for (uint32_t slot = 0; slot < spares; ++slot) {
+            if ((incomingMask & (1U << slot)) == 0) {
+                continue;
+            }
             if (lane == 0) {
-                auto flag = reinterpret_cast<__gm__ int64_t*>(Window(rank) + kControlStride * kCacheLine);
-                gm_signal_wait_until_eq_for_barrier(flag, static_cast<int64_t>(epoch));
+                gm_signal_wait_until_eq_for_barrier(ReadyFlag(rank * spares + slot), static_cast<int64_t>(epoch));
             }
             SyncAll<true>();
-            CopyExpert(masters, rank, false, lane, lanes);
+            CopyExpert(masters + slot, rank, false, lane, lanes, slot);
         }
         if (lane == 0 && changed) {
             Fence<HardEvent::S_MTE3>();
-            DataCopy(Global<int32_t>(resident), tags, ranks);
+            DataCopy(Global<int32_t>(resident), tags, ranks * spares);
         }
         // A mixed shared projection can bind the placement object before
         // Solve selects the synchronous fallback. It has no deferred copies
         // or completion signals left for the dispatch loop.
         fanout = 0;
         receive = false;
+        incomingMask = 0;
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
     }
@@ -511,7 +535,9 @@ struct Prologue {
 
     __aicore__ inline bool Moving(uint32_t group) const
     {
-        return (fanout != 0 && group > 0 && group <= slices) || (receive && group == ReceiveGroup());
+        const uint32_t slot = group - ReceiveGroup();
+        return (fanout != 0 && group > 0 && group <= slices) ||
+               (slot < spares && (incomingMask & (1U << slot)) != 0);
     }
 
     // Only non-token lanes borrow the low 64 KiB of UB. INT8 dispatch
@@ -528,11 +554,12 @@ struct Prologue {
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         }
         if (push) {
-            CopyExpert(sendExpert, sendTarget, true, stripeId + (group - 1) * stripeSize, stripeSize * slices);
+            CopyExpert(sendExpert, sendTarget / spares, true, stripeId + (group - 1) * stripeSize,
+                       stripeSize * slices, sendTarget % spares);
         } else {
-            auto flag = reinterpret_cast<__gm__ int64_t*>(Window(rank) + kControlStride * kCacheLine);
-            gm_signal_wait_until_eq_for_barrier(flag, static_cast<int64_t>(epoch));
-            CopyExpert(masters, rank, false, lane - ranks, lanes - ranks);
+            const uint32_t slot = group - ReceiveGroup();
+            gm_signal_wait_until_eq_for_barrier(ReadyFlag(rank * spares + slot), static_cast<int64_t>(epoch));
+            CopyExpert(masters + slot, rank, false, lane - ranks, lanes - ranks, slot);
         }
         PipeBarrier<PIPE_ALL>();
         if (!packed) {
@@ -546,7 +573,7 @@ struct Prologue {
         // Dispatch has already synchronized all AIV writers. Every send
         // finishes before any destination is allowed to wait for its spare.
         if (group == slices && lane < fanout) {
-            auto flag = reinterpret_cast<__gm__ int64_t*>(Window(notifyTarget) + kControlStride * kCacheLine);
+            auto flag = ReadyFlag(notifyTarget);
             gm_store(flag, static_cast<int64_t>(epoch));
             gm_dcci(flag);
         }
@@ -567,8 +594,8 @@ struct Prologue {
             pending = PrepareRoutes();
         }
         SyncAll<true>();
-        auto plan = Local<int32_t>(86016, kControlStride * 4);
-        DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), kControlStride * 4);
+        auto plan = Local<int32_t>(86016, PlanStride() * 4);
+        DataCopy(plan, Global<int32_t>(reinterpret_cast<GM_ADDR>(count)), PlanStride() * 4);
         Fence<HardEvent::MTE2_S>();
         const bool moved = plan.GetValue(0) > 0;
         primaryLayout = primaryLayout && !moved;

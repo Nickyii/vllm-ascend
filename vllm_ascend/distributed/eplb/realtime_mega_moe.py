@@ -10,6 +10,7 @@ import torch
 _MIB = 1 << 20
 _LIST_BYTES = 512
 _INDEXED_MAX_ROUTES = 4096
+_PACKED_CHUNK_ROWS = 4096
 
 
 @dataclass(frozen=True)
@@ -24,16 +25,26 @@ class MegaMoeLayout:
     shared_width: int = 0
     activation_clamp: float | None = None
     packed_int4: bool = False
+    spares: int = 1
+
+    @property
+    def masters(self):
+        return self.slots - self.spares
 
     def __post_init__(self):
-        if self.ranks not in (8, 16) or not 2 <= self.slots <= 63 or self.ranks * (self.slots - 1) > 512:
+        if not 1 <= self.spares < self.slots or self.spares * self.ranks > 64:
+            raise ValueError("Expected at least one primary per rank and 1 to 64 spare slots across the EP group")
+        if self.ranks not in (8, 16) or not 2 <= self.slots <= 63 or self.ranks * self.masters > 512:
             raise ValueError("A3 realtime MegaMoE supports EP8/16 and up to 512 logical experts")
-        capacity_limit = 2048 if self.packed_int4 else 1024
-        if not 1 <= self.topk <= min(8, self.ranks * (self.slots - 1)) or not 1 <= self.capacity <= capacity_limit:
+        capacity_limit = _PACKED_CHUNK_ROWS if self.packed_int4 else 1024
+        if not 1 <= self.topk <= min(8, self.ranks * self.masters) or not 1 <= self.capacity <= capacity_limit:
             raise ValueError(f"A3 realtime MegaMoE requires top-k <= 8 and at most {capacity_limit} rows per rank")
         if self.hidden % 512 or self.width % 512 or not 0 < self.hidden <= 16384 or not 0 < self.width <= 32768:
             raise ValueError("Realtime MegaMoE requires aligned projection sizes")
 
+        max_routes = self.capacity * self.ranks * min(self.slots, self.topk)
+        if self.capacity > 2048 and 2 * max_routes * max(self.hidden, self.width) >= 2**32:
+            raise ValueError("A single packed projection could overflow its row offsets")
         if self.activation_clamp is not None and not 0 <= self.activation_clamp <= torch.finfo(torch.float32).max:
             raise ValueError("SwiGLU activation clamp must be a nonnegative finite float")
         if not 0 <= self.shared_count <= 2 or (self.shared_count == 0) != (self.shared_width == 0):
@@ -82,9 +93,9 @@ class MegaMoeLayout:
 
     @property
     def required_window_bytes(self):
-        # 1 MiB for EPLB control and histograms, followed by one staged expert.
+        # 1 MiB for EPLB control and histograms, followed by disjoint staging rows for the spare slots.
         # Leave the last MiB to CANN's rank counters and per-core barriers.
-        return self.window_offset + sum(self.view_sizes) + 2 * _MIB
+        return self.window_offset + self.spares * sum(self.view_sizes) + 2 * _MIB
 
     @staticmethod
     def _lists(views, sizes, slots):
@@ -143,7 +154,7 @@ class MegaMoeExecution:
         self.tilings = {}
         self.layers = [None] * layers
         self.workspace = None
-        self.tags = torch.full((layers, layout.ranks), -1, device=device, dtype=torch.int32)
+        self.tags = torch.full((layers, layout.ranks * layout.spares), -1, device=device, dtype=torch.int32)
         self.descriptors = [None] * layers
         self.views = [None] * layers
         self.epoch = 0
@@ -166,6 +177,7 @@ class MegaMoeExecution:
                 layout.shared_width,
                 layout.activation_clamp,
                 layout.packed_int4,
+                layout.spares,
             ).to(self.device)
         if self.workspace is None or self.workspace.numel() < layout.workspace_bytes:
             self.workspace = torch.empty(layout.workspace_bytes, device=self.device, dtype=torch.uint8)
@@ -202,4 +214,5 @@ class MegaMoeExecution:
             layout.shared_count,
             layout.shared_width,
             self.transfer_slices,
+            layout.spares,
         )

@@ -36,10 +36,19 @@ It runs the installed A3 MegaMoE dispatch, both expert projections, activation a
 combine in that same launch. The selection of logical experts and their scores is
 unchanged.
 
-Each rank reserves one spare per MoE layer. A matching resident tag lets the
-same layer reuse its weights and scales on a later step. Decode rows go to
-primary experts. Padding does not contribute to prefill load. The plan stays on
-the device and the fused backend does not start an HIXL transfer worker.
+The EPLB setting `num_redundant_experts` is the total spare count for
+one layer across the EP group. Divide it by the EP size to get the
+number of spare slots per rank. With EP16, 16 and 32 reserve one and
+two slots per rank respectively. The fused backend requires an equal
+positive count on all ranks and supports up to 64 slots across the
+group. The standalone HIXL backend requires one slot per rank.
+
+Each slot has its own resident tag, staging area and completion flag.
+Weights and scales stay in that layer's slots across steps. The planner
+can send different experts to the same rank, with at most one active copy of a
+given expert per rank. A matching tag avoids a new transfer. Decode rows
+use primary experts. Padding contributes no prefill load. The plan stays
+on the device and the fused backend does not start an HIXL worker.
 
 One vector core plans the placement while the other cores prepare primary
 indices and shard prefixes. Only experts that can export a replica quota
@@ -128,6 +137,13 @@ the packed path. A peer with no local prefill contributes a zero mask so
 all EP ranks participate in the same placement barriers and apply the
 global token threshold.
 
+With prefill context parallelism (PCP), the EP group spans DP, PCP and
+TP. On 16 devices, DP4 with TP4 and DP4 with PCP4 and TP1 both form
+one EP16 group. Only the fused backend supports PCP. It builds the
+prefill mask from local segments after PCP partitioning and reordering.
+Use the per-rank capacity reported by MegaMoE when sizing the workspace.
+The PCP capacity includes room for replicated queries and chunk padding.
+
 Routed weights use NZ storage with packed INT64 scales. W4A8 additionally
 requires two FP32 compensation vectors. The six views share one completion
 epoch. INT4 preprocessing owns its events within the token-pulling cores,
@@ -163,20 +179,22 @@ core consumes the prefix signal exactly once, even when it has no tiles
 in that prefix. Activation readiness still follows the original expert
 boundaries.
 
-The first primary and the spare use split projections only when the
+The first primary and the final spare use split projections only when the
 input workspace stride equals the hidden size. If the down projection
 needs a wider input, both use whole experts so activation cannot overwrite
 unread input rows.
 
-The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
-experts per rank and top-k up to 8. The hidden size and combined gate/up
+The layout accepts EP8 or EP16, up to 512 logical experts, at most 63
+physical experts per rank including spares, and top-k up to 8. The hidden size and combined gate/up
 widths must be multiples of 512. W8A8 supports up to 1024 rows per rank.
-W4A8 supports up to 2048 rows per rank when each routing core can hold its
-top-k shard. Check available KV cache capacity after allocating spare rows and
-workspace. The numerical test below exercises EP16.
+The non-batched A3 W4A8 schedule supports up to 4096 rows per rank
+when each routing core can hold its top-k shard and projection offsets
+fit in 32 bits. The binding checks these limits before launch. Check
+available KV cache capacity after allocating spare rows and workspace.
+The numerical test below exercises EP16.
 
-On the verified A3 W4A8 path, the permute prologue, dispatch, GMM and combine
-use the same 2048-row chunk capacity. This lets a single placement cover the
+On this W4A8 path, the permute prologue, dispatch, GMM and combine
+use the same chunk capacity. This lets a single placement cover the
 whole prefill chunk. The count table can then be consumed once and the weight
 transfer can overlap dispatch. The extra workspace scales with the configured
 capacity. Both the chunk size and the placement decisions are private to the
@@ -228,6 +246,11 @@ and the remaining flag budget. Each later expert retains at least one
 notification. Batched decode keeps its original expert numbering even
 when empty experts are skipped.
 
+With multiple spare slots the planner reserves already resident
+matches before assigning the remaining transfers to free slots on
+the chosen rank. The following cost adjustments apply to one spare
+per rank.
+
 On A3, the W4A8 projection packs two rows per token. Each 128-row tile
 therefore covers 64 tokens. The planner counts unused rows in the final
 tile of each primary as it accumulates load. It updates the estimate
@@ -263,10 +286,15 @@ To test the wider workspace stride, append these arguments to the base command
 --packed-int4 --shape 384 2048 6144 --topk 6 --wide-prefill --batch-sweep
 ```
 
-The check compares valid outputs with native MegaMoE and validates the physical
-assignments against standalone Solve. For W4A8 the reference additionally
-reconstructs placement, bounded quotas and per-source rounding on CPU.
-It checks target uniqueness, peak limits and hit count. Use
+For two slots per rank and a local capacity above 2048, append
+`--packed-int4 --shape 384 5120 4608 --topk 6 --wide-prefill --extended-prefill 2092 --spares 2`
+to the base command. The device test checks concurrent transfers into
+different slots on one rank and reuse of those slots on a later call.
+
+The check compares valid outputs with native MegaMoE. The multi-slot
+reference reconstructs placement, quotas and per-source rounding on
+CPU. It checks the unique assignment of each receiving slot and the
+resident weights. The single-slot tests also check standalone Solve. Use
 `--min-tokens` to set the minimum replica quota for this test (default
 1024). The test checks the complete resident weights
 and scales against the owner. Cases cover uniform and skewed loads, cache hits,

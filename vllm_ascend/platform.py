@@ -1392,26 +1392,27 @@ def _validate_realtime_eplb_config(config: VllmConfig) -> None:
     p = config.parallel_config
     if not config.model_config.enforce_eager or not p.enable_expert_parallel:
         raise ValueError("Realtime EPLB requires eager execution with expert parallelism")
-    if (
-        max(
-            p.pipeline_parallel_size,
-            p.prefill_context_parallel_size,
-            p.decode_context_parallel_size,
-        )
-        > 1
-    ):
-        raise ValueError("Realtime EPLB requires unpartitioned pipeline and context dimensions")
-    if config.speculative_config is not None or p.enable_dbo or config.lora_config is not None:
-        raise ValueError("Realtime EPLB requires a single target forward and an undivided execution stream")
-    ep_size = p.tensor_parallel_size * p.data_parallel_size
-    if p.expert_placement_strategy != "linear" or p.eplb_config.num_redundant_experts != ep_size:
-        raise ValueError("The contiguous transfer-plan kernel requires linear placement and one spare per EP rank")
-    if p.eplb_config.log_balancedness:
-        raise ValueError("Native windowed balancedness logging requires dynamic or static EPLB")
+    if p.pipeline_parallel_size > 1 or p.decode_context_parallel_size > 1:
+        raise ValueError("Realtime EPLB requires PP=1 and DCP=1")
     extra = config.additional_config or {}
     fused_mc2 = extra.get("enable_fused_mc2", 0)
+    if p.prefill_context_parallel_size > 1 and fused_mc2 not in (2, 3):
+        raise ValueError("Realtime EPLB with PCP requires the fused MegaMoE backend")
+    if config.speculative_config is not None or p.enable_dbo or config.lora_config is not None:
+        raise ValueError("Realtime EPLB requires a single target forward and an undivided execution stream")
+    ep_size = p.tensor_parallel_size * p.prefill_context_parallel_size * p.data_parallel_size
+    redundant = p.eplb_config.num_redundant_experts
+    if p.expert_placement_strategy != "linear" or redundant <= 0 or redundant % ep_size:
+        raise ValueError("Realtime EPLB requires linear placement and an equal positive spare count per EP rank")
+    if p.eplb_config.log_balancedness:
+        raise ValueError("Native windowed balancedness logging requires dynamic or static EPLB")
     if fused_mc2 in (2, 3) and ep_size not in (8, 16):
         raise ValueError("Realtime CANN MegaMoE requires EP8 or EP16")
+    if fused_mc2 in (2, 3):
+        if redundant > 64:
+            raise ValueError("Realtime MegaMoE supports at most 64 spare slots in the EP group")
+    elif redundant != ep_size:
+        raise ValueError("The separate HIXL transfer-plan kernel requires one spare per EP rank")
     if (
         fused_mc2 not in (0, 2, 3)
         or extra.get("expert_offload_config", {}).get("enabled", False)
