@@ -706,6 +706,31 @@ if(NOT dispatch MATCHES "PullFirstPanel\\(params, head" OR NOT dispatch MATCHES 
    NOT dispatch MATCHES "uint32_t FirstPanelRows")
     message(FATAL_ERROR "Missing first-panel dispatch or Cube completion hook")
 endif()
+# The number of physical slots changes the length of the count tables.
+# Keep both the routed accumulators and the following INT4 rows aligned
+# independently of the number of replicas. No extra tensor is allocated.
+string(REPLACE [=[            if constexpr (MASK_ROUTING) {
+                workspaceOffset =
+                    RoundUp<ALIGN_512>]=]
+    [=[            constexpr bool packedPrefill = !BatchedDispatch && !DedupOn_ &&
+                std::is_same_v<ElementB, AscendC::int4b_t>;
+            if constexpr (MASK_ROUTING || packedPrefill) {
+                workspaceOffset =
+                    RoundUp<ALIGN_512>]=] dispatch "${dispatch}")
+if(NOT dispatch MATCHES "constexpr bool packedPrefill = !BatchedDispatch")
+    message(FATAL_ERROR "Missing packed prefill workspace alignment")
+endif()
+# Per-token scales can shift output off a 512-byte boundary on padded batches.
+# Use the existing 512-byte headroom before the private transfer window.
+string(REPLACE [=[                offsetD = offsetPeerPerTokenScale + perTokenScaleSize;]=]
+    [=[                offsetD = offsetPeerPerTokenScale + perTokenScaleSize;
+                if constexpr (!BatchedDispatch && !MASK_ROUTING && !DedupOn_ &&
+                              std::is_same_v<ElementB, AscendC::int4b_t>) {
+                    offsetD = RoundUp<ALIGN_512>(static_cast<uint64_t>(offsetD));
+                }]=] dispatch "${dispatch}")
+if(NOT dispatch MATCHES "offsetD = RoundUp<ALIGN_512>")
+    message(FATAL_ERROR "Missing packed prefill peer output alignment")
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")
