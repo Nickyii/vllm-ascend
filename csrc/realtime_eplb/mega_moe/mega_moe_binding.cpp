@@ -32,6 +32,29 @@ int64_t indexed_workspace(int64_t rows, int64_t topk, int64_t ranks, int64_t slo
     return 3 * 512 + 4 * (recv + stride * ranks * slots);
 }
 
+// W4 routed experts with a shared INT8 projection use the verified A3
+// schedule. Two FP16 accumulator rows share storage between GMM1/GMM2,
+// as do the packed input and activated rows. Per-row scales are FP32.
+int64_t routed_row_bytes(bool packed, int64_t shared_count, int64_t hidden, int64_t width)
+{
+    const int64_t stride = std::max(hidden, width);
+    if (packed && shared_count > 0) {
+        return 4 * stride + std::max(hidden, width / 2) + 2 * sizeof(float);
+    }
+    return (packed ? 6 : 4) * stride + 2 * sizeof(float);
+}
+
+// Match MegaMoeLayout.receive_budget. Retain the complete EP route table,
+// but reuse a bounded projection workspace across receiver rounds.
+int64_t receive_budget(int64_t capacity, int64_t topk, int64_t ranks, int64_t slots, bool packed, int64_t shared_count)
+{
+    const int64_t total = capacity * ranks * std::min(slots, topk);
+    if (!packed || !shared_count || ranks != 16 || capacity < 1024) {
+        return total;
+    }
+    return std::min(total, (2 * capacity * topk + kBlockedRows - 1) / kBlockedRows * kBlockedRows);
+}
+
 // The compiler and the host both use the same installed CANN A3 tiling type.
 // Prepare every legal row count once. A forward only selects the table row.
 at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t ranks,
@@ -65,10 +88,9 @@ at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t rank
         TORCH_CHECK(2 * max_routes * std::max(k, width) <= std::numeric_limits<uint32_t>::max(),
                     "A single packed projection could overflow its row offsets");
     }
-    // A packed routed token occupies two projection rows. Reserve both
-    // before placing the independent INT8 shared accumulator.
-    const int64_t bytes_per_channel = packed ? 6 : 4;
-    const int64_t routed_bytes = 3 * kMiB + max_routes * (bytes_per_channel * std::max(k, width) + 8) +
+    const int64_t budget = receive_budget(capacity, topk, ranks, slots, packed, shared_count);
+    TORCH_CHECK(!batched || budget == max_routes, "Bounded receive scratch requires non-batched A3 dispatch");
+    const int64_t routed_bytes = 3 * kMiB + budget * routed_row_bytes(packed, shared_count, k, width) +
                                  indexed_workspace(capacity, topk, ranks, slots);
     auto table = at::zeros({capacity, kStepBytes}, at::kByte);
     for (int64_t m = 1; m <= capacity; ++m) {
@@ -94,8 +116,9 @@ at::Tensor make_tilings(int64_t capacity, int64_t k, int64_t width, int64_t rank
         t.sharedExpertNum = shared_count;
         t.sharedIsQuant = shared_count != 0;
         t.sharedWorkspaceOffset = (routed_bytes + 511) / 512 * 512;
-        t.maxRecvTokenNum = t.recvRoundBudget = max_routes;
-        t.recvRoundsMax = 1;
+        t.maxRecvTokenNum = max_routes;
+        t.recvRoundBudget = budget;
+        t.recvRoundsMax = (max_routes + budget - 1) / budget;
         std::memcpy(table.data_ptr<uint8_t>() + (m - 1) * kStepBytes, &data, sizeof(data));
     }
     return table;
@@ -153,11 +176,11 @@ std::tuple<at::Tensor, at::Tensor> run(
     const int64_t capacity = tiling.size(0) * ranks * std::min(slots, ids.size(1));
     TORCH_CHECK(shared_count >= 0 && shared_count <= MEGA_MOE_A3_MAX_SHARED_EXPERT_NUM);
     TORCH_CHECK(shared_width >= 0 && shared_width <= 32768 && (shared_count > 0) == (shared_width > 0));
-    const int64_t bytes_per_channel = packed ? 6 : 4;
     if (tiling.size(0) > kRegularChunkRows) {
         TORCH_CHECK(2 * capacity * std::max(x.size(1), width) <= std::numeric_limits<uint32_t>::max());
     }
-    const int64_t routed = 4 * kMiB + capacity * (bytes_per_channel * std::max(x.size(1), width) + 8) +
+    const int64_t budget = receive_budget(tiling.size(0), ids.size(1), ranks, slots, packed, shared_count);
+    const int64_t routed = 4 * kMiB + budget * routed_row_bytes(packed, shared_count, x.size(1), width) +
                            indexed_workspace(tiling.size(0), ids.size(1), ranks, slots);
     const int64_t mask_rows = std::min(tiling.size(0), kIndexedMaxRoutes / ids.size(1));
     const int64_t bitmap = ((mask_rows + 31) / 32 * 32) * ranks * slots;

@@ -445,9 +445,39 @@ public:
     }
 
 private:
-    // Preserve the per-expert quota while matching a multi-slot plan to
-    // resident weights. Index the resident slots by logical expert so a
-    // miss does not have to scan every rank and every staging slot.
+    // Reuse a warm target even if its remaining room is just short of
+    // the original quota. Only the second pass can return rows to the
+    // owner, subject to the same peak cap and replica minimum as balancing.
+    __aicore__ inline int32_t ReturnBudget(int32_t i, int32_t bound, int32_t pass)
+    {
+        if (pass == 0) {
+            return 0;
+        }
+        const int32_t owner = bestSBuf_.Get<int32_t>().GetValue(i);
+        const int32_t room = bound - excessBuf_.Get<int32_t>().GetValue(owner);
+        const int32_t transferable = bestQBuf_.Get<int32_t>().GetValue(i) - minTokens_;
+        return room < transferable ? room : transferable;
+    }
+
+    __aicore__ inline void ReturnRows(int32_t i, int32_t rows)
+    {
+        const int32_t owner = bestSBuf_.Get<int32_t>().GetValue(i);
+        const int32_t expert = bestEBuf_.Get<int32_t>().GetValue(i);
+        auto quotas = bestQBuf_.Get<int32_t>();
+        auto primary = exportedBuf_.Get<int32_t>();
+        auto post = excessBuf_.Get<int32_t>();
+        auto padding = tmp64Buf_.Get<int32_t>();
+        const int32_t before = primary.GetValue(expert);
+        const int32_t after = before + rows;
+        quotas.SetValue(i, quotas.GetValue(i) - rows);
+        primary.SetValue(expert, after);
+        post.SetValue(owner, post.GetValue(owner) + rows);
+        padding.SetValue(owner, padding.GetValue(owner) +
+                                    ((-after) & (kPackedTileRows - 1)) - ((-before) & (kPackedTileRows - 1)));
+    }
+
+    // Index resident slots by logical expert. Match whole quotas first,
+    // then permit a bounded reduction when a warm target is nearly full.
     __aicore__ inline int32_t ReuseResidentSlots(GM_ADDR resident, int32_t count)
     {
         auto tags = afterBuf_.Get<int32_t>();
@@ -513,6 +543,7 @@ private:
                 if (head < 0 || HasExpert(tags, d, e)) {
                     continue;
                 }
+                const int32_t room = bound + ReturnBudget(i, bound, pass);
                 for (int32_t link = head; link >= 0; link = next.GetValue(link)) {
                     const int32_t r = link / redundant_;
                     if (loads.GetValue(r) > peak || HasTransfer(occupant, experts, r, e)) {
@@ -524,7 +555,7 @@ private:
                         const int32_t pos = r * redundant_ + s;
                         const int32_t other = occupant.GetValue(pos);
                         if (other < 0) {
-                            if (post.GetValue(r) + q <= bound) {
+                            if (post.GetValue(r) + q <= room) {
                                 best = pos;
                                 otherRows = 0;
                                 break;
@@ -536,7 +567,7 @@ private:
                         }
                         const int32_t q2 = quotas.GetValue(other);
                         const int32_t e2 = experts.GetValue(other);
-                        if (post.GetValue(r) + q - q2 > bound || post.GetValue(d) + q2 - q > bound ||
+                        if (post.GetValue(r) + q - q2 > room || post.GetValue(d) + q2 - q > bound ||
                             HasExpert(tags, r, e2) || HasTransfer(occupant, experts, d, e2)) {
                             continue;
                         }
@@ -556,7 +587,12 @@ private:
                     targets.SetValue(i, r);
                     slots.SetValue(i, best % redundant_);
                     post.SetValue(d, post.GetValue(d) + otherRows - q);
-                    post.SetValue(r, post.GetValue(r) + q - otherRows);
+                    int32_t nextRows = post.GetValue(r) + q - otherRows;
+                    if (nextRows > bound) {
+                        ReturnRows(i, nextRows - bound);
+                        nextRows = bound;
+                    }
+                    post.SetValue(r, nextRows);
                     break;
                 }
             }
@@ -665,8 +701,11 @@ private:
                     continue;
                 }
                 for (uint32_t r = 0; r < numRanks_; ++r) {
-                    if (tags.GetValue(r) != expert || loads.GetValue(r) > peak ||
-                        loads.GetValue(r) + quotas.GetValue(i) > bound) {
+                    if (tags.GetValue(r) != expert || loads.GetValue(r) > peak) {
+                        continue;
+                    }
+                    const int32_t excess = loads.GetValue(r) + quotas.GetValue(i) - bound;
+                    if (excess > 0 && excess > ReturnBudget(i, bound, pass)) {
                         continue;
                     }
                     const int32_t other = occupant.GetValue(r);
@@ -675,6 +714,9 @@ private:
                             continue;
                         }
                         targets.SetValue(other, dest);
+                    }
+                    if (excess > 0) {
+                        ReturnRows(i, excess);
                     }
                     // Donors start above peak and cannot be selected as receivers.
                     post.SetValue(dest, loads.GetValue(dest) + (other < 0 ? 0 : quotas.GetValue(other)));

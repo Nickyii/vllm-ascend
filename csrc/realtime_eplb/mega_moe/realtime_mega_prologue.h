@@ -577,6 +577,14 @@ struct Prologue {
             gm_store(flag, static_cast<int64_t>(epoch));
             gm_dcci(flag);
         }
+        // Each round visits every physical slot, even if the round table
+        // contains no tokens for it. All slots are ready by the end of the
+        // first sweep. Retire both directions before reusing token scratch.
+        if (packed && group + 1 == masters + spares) {
+            fanout = 0;
+            receive = false;
+            incomingMask = 0;
+        }
     }
 
     __aicore__ inline void Run()

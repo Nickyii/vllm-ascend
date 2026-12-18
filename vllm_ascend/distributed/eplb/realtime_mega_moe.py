@@ -53,6 +53,15 @@ class MegaMoeLayout:
             raise ValueError("Expected an aligned shared W8A8 projection width")
 
     @property
+    def receive_budget(self):
+        # Limit mixed A3 EP16 scratch to two average rank loads. Overflow is
+        # consumed in the native receive loop, including decode and padding.
+        total = self.capacity * self.ranks * min(self.slots, self.topk)
+        if not self.packed_int4 or not self.shared_count or self.ranks != 16 or self.capacity < 1024:
+            return total
+        return min(total, (2 * self.capacity * self.topk + 127) // 128 * 128)
+
+    @property
     def workspace_bytes(self):
         max_routes = self.capacity * self.ranks * min(self.slots, self.topk)
 
@@ -62,11 +71,14 @@ class MegaMoeLayout:
         # Mask routing adds an inverse map and per-source expanded indices.
         stride = (min(self.capacity * self.topk, _INDEXED_MAX_ROUTES) + 127) // 128 * 128
         indexed = 3 * 512 + 4 * (max_routes + stride * self.ranks * self.slots)
-        # A3 splits each W4A8 activation row into two INT4 rows. Reserve
-        # the second FP16 accumulator before the input and barrier regions.
-        bytes_per_channel = 6 if self.packed_int4 else 4
-        row_bytes = bytes_per_channel * max(self.hidden, self.width) + 8
-        routed = align(4 * _MIB + max_routes * row_bytes + indexed)
+        # Match routed_row_bytes in the A3 binding. The verified mixed path
+        # reuses the packed input row for the down-projection input.
+        stride = max(self.hidden, self.width)
+        if self.packed_int4 and self.shared_count:
+            row_bytes = 4 * stride + max(self.hidden, self.width // 2) + 8
+        else:
+            row_bytes = (6 if self.packed_int4 else 4) * stride + 8
+        routed = align(4 * _MIB + self.receive_budget * row_bytes + indexed)
         if not self.shared_count:
             return routed
         # A3 INT8 pair reuses the larger accumulator for GMM1 and GMM2.

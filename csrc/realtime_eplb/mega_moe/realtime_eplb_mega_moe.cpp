@@ -58,8 +58,9 @@ __aicore__ inline void RunRealtimeMegaMoe(
                                    ? vllm_ascend::mega::kPackedChunk
                                    : MegaMoeConfig::GetPermuteChunk(info.common.useBatchedDispatch != 0);
         const bool singleChunk = info.common.numMaxTokensPerRank <= chunkRows;
+        const bool transferOnce = Packed || info.common.recvRoundsMax == 1;
         if (singleChunk && prefill != nullptr && !info.common.useBatchedDispatch && plan.masters >= 4 &&
-            plan.lanes >= 2 * plan.ranks && info.common.recvRoundsMax == 1) {
+            plan.lanes >= 2 * plan.ranks && transferOnce) {
             plan.slices = slices < plan.masters ? slices : 0;
         }
 #endif
@@ -67,7 +68,7 @@ __aicore__ inline void RunRealtimeMegaMoe(
         // The permute table has one aligned physical histogram per non-solver AIV.
         // Budget the wider, spare-inclusive layout before Solve picks the stride.
         const uint32_t tableBytes = (plan.lanes - 1) * (plan.experts + plan.ranks * plan.spares) * sizeof(int32_t);
-        if (singleChunk && !Indexed && prefill != nullptr && info.common.recvRoundsMax == 1 && tableBytes <= 128 * 1024) {
+        if (singleChunk && !Indexed && prefill != nullptr && transferOnce && tableBytes <= 128 * 1024) {
             plan.xMask = mask;
             // Within the reserved first MiB, disjoint from route ids,
             // partial histograms, compact plan and native scratch.

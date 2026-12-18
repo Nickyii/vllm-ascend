@@ -259,7 +259,10 @@ def test_packed_prefill_capacity_is_separate_from_int8(capacity):
         delta = (capacity - first.capacity) * layout.ranks * layout.topk
         assert layout.workspace_bytes - first.workspace_bytes >= delta * (6 * layout.hidden + 8)
         shared = MegaMoeLayout(*shape, capacity, shared_count=1, shared_width=4608, packed_int4=True)
-        assert shared.workspace_bytes - layout.workspace_bytes >= capacity * (7 * layout.hidden + 2304 + 8)
+        assert shared.receive_budget == (2 * capacity * layout.topk + 127) // 128 * 128
+        shared_min = capacity * (7 * layout.hidden + 2304 + 8)
+        assert shared.workspace_bytes >= shared.receive_budget * (5 * layout.hidden + 8) + shared_min
+        assert shared.workspace_bytes < layout.workspace_bytes // 4
     payload = capacity * layout.topk * (layout.hidden * 3 + 516)
     assert layout.window_offset >= 10 * 1024**2 + payload
     with pytest.raises(ValueError, match="1024 rows"):
@@ -268,6 +271,60 @@ def test_packed_prefill_capacity_is_separate_from_int8(capacity):
         MegaMoeLayout(16, 25, 8, 8192, 4608, 4096, packed_int4=True)
     with pytest.raises(ValueError, match="4096 rows"):
         MegaMoeLayout(*shape, 4097, packed_int4=True)
+
+
+@pytest.mark.parametrize("hidden,width", [(5120, 4608), (4096, 6144), (2048, 8192)])
+@pytest.mark.parametrize("spares,shared_count", [(1, 1), (2, 1), (4, 2)])
+def test_mixed_workspace_matches_packed_routes(hidden, width, spares, shared_count):
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    def align(n):
+        return (n + 511) // 512 * 512
+
+    capacity, ranks, topk, slots = 2092, 16, 6, 24 + spares
+    layout = MegaMoeLayout(
+        ranks, slots, topk, hidden, width, capacity, shared_count, 4608, packed_int4=True, spares=spares
+    )
+    # Compute buffer sizes separately from the concrete row representation.
+    rows = (2 * capacity * topk + 127) // 128 * 128
+    assert rows == layout.receive_budget
+    indices = 3 * 512 + 4 * (capacity * ranks * topk + 4096 * ranks * slots)
+    accumulators = rows * 2 * max(hidden, width) * 2
+    packed = rows * max(hidden, width // 2)
+    route_limit = align(4 * 1024**2 + indices + accumulators + packed + rows * 8)
+    n = capacity * shared_count
+    projection = align(n * max(hidden, 4608) * 4)
+    activation = align(n * 2304) + align(capacity * hidden)
+    scales = align(capacity * 4) + align(n * 4)
+    assert layout.workspace_bytes == route_limit + projection + activation + scales + align(n * hidden * 2)
+
+
+@pytest.mark.parametrize(
+    "ranks,capacity,packed,shared",
+    [
+        (8, 2048, True, 1),
+        (16, 1023, True, 1),
+        (16, 2048, True, 0),
+        (16, 1024, False, 1),
+        (16, 1024, True, 1),
+        (16, 2048, True, 1),
+        (16, 2092, True, 1),
+        (16, 4096, True, 2),
+    ],
+)
+def test_receive_budget_scope(ranks, capacity, packed, shared):
+    from vllm_ascend.distributed.eplb.realtime_mega_moe import MegaMoeLayout
+
+    layout = MegaMoeLayout(
+        ranks, 26, 6, 5120, 4608, capacity, shared, 4608 if shared else 0, packed_int4=packed, spares=2
+    )
+    full = capacity * ranks * 6
+    if ranks == 16 and packed and shared and capacity >= 1024:
+        assert 12 * capacity <= layout.receive_budget < 12 * capacity + 128
+        assert (full + layout.receive_budget - 1) // layout.receive_budget <= 8
+        assert layout.receive_budget % 128 == 0
+    else:
+        assert layout.receive_budget == full
 
 
 def test_packed_megamoe_spare_carries_both_compensation_vectors():
@@ -322,7 +379,11 @@ def test_realtime_megamoe_shared_activation_and_buffer_contract(packed):
     assert configured.slots == layout.slots
     assert configured.shared_count == 1 and configured.shared_width == 2048
     assert configured.activation_clamp == 6.0
-    assert configured.workspace_bytes > layout.workspace_bytes
+    # The verified mixed path reuses one packed input row per route.
+    # For this shape each shared segment already has a 512-byte stride.
+    saving = layout.capacity * layout.ranks * layout.topk * layout.hidden if packed else 0
+    shared_bytes = layout.capacity * (4 * 2048 + 1024 + 1024 + 4 + 4 + 2 * 1024)
+    assert configured.workspace_bytes == layout.workspace_bytes - saving + shared_bytes
     assert configured.required_window_bytes == layout.required_window_bytes
     assert all(row[:2] == [8, view[0].data_ptr()] for row, view in zip(tables, views, strict=True))
     without, views, tables = layout.bind_shared({}, {"activation_clamp": None})

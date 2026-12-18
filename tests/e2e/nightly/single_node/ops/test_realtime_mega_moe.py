@@ -90,26 +90,33 @@ def prefill_rows(m, case, rank, world):
     return active
 
 
-def remap_resident_hosts(result, tags, layout):
+def remap_resident_hosts(result, tags, layout, minimum):
     n = int(result[0].item())
     experts, targets, quotas = [result[k].cpu().flatten().tolist()[:n] for k in (1, 3, 4)]
     old = targets.copy()
     owners = result[2].cpu().flatten().tolist()[:n]
     loads = result[9].cpu().flatten().tolist()
     peak = int(result[10].max().item())
-    for bound in (peak, peak + peak // 16):
+    donors = result[10].cpu().flatten().tolist()
+    for phase, bound in enumerate((peak, peak + peak // 16)):
         for i, expert in enumerate(experts):
             current = targets[i]
             if tags[current] == expert:
                 continue
             for alt in range(layout.ranks):
-                if tags[alt] != expert or loads[alt] > peak or loads[alt] + quotas[i] > bound:
+                if tags[alt] != expert or loads[alt] > peak:
+                    continue
+                transferred = min(quotas[i], bound - loads[alt])
+                restored = quotas[i] - transferred
+                if restored and (not phase or transferred < minimum or donors[owners[i]] + restored > bound):
                     continue
                 if alt in targets:
                     j = targets.index(alt)
                     if experts[j] == expert or loads[current] + quotas[j] > bound:
                         continue
                     targets[j] = current
+                donors[owners[i]] += restored
+                quotas[i] = transferred
                 targets[i] = alt
                 break
     assert len(set(targets)) == n
@@ -126,7 +133,7 @@ def remap_resident_hosts(result, tags, layout):
 
 def packed_quota_reference(loads, layout, rank, result, tags, minimum):
     """Apply the bounded cost correction and independently apportion whole rows per source."""
-    owners, experts, targets, quotas, after = remap_resident_hosts(result, tags, layout)
+    owners, experts, targets, quotas, after = remap_resident_hosts(result, tags, layout, minimum)
     primary = loads.sum(0).tolist()
     cold = [0] * layout.ranks
     masters = layout.masters
@@ -265,7 +272,7 @@ def multi_slot_reference(loads, layout, rank, tags, minimum):
     resident = [tags[d * r : (d + 1) * r] for d in peers]
     peak = max(after)
     limit = peak + peak // 16
-    for bound in (peak, limit):
+    for phase, bound in enumerate((peak, limit)):
         for i, e in enumerate(experts):
             d, q = targets[i], quotas[i]
             if e in resident[d]:
@@ -275,14 +282,15 @@ def multi_slot_reference(loads, layout, rank, tags, minimum):
                     continue
                 if any(j is not None and experts[j] == e for j in seats[alt]):
                     continue
-                if None in seats[alt] and after[alt] + q <= bound:
+                slack = min(q - minimum, bound - after[owners[i]]) if phase else 0
+                if None in seats[alt] and after[alt] + q - slack <= bound:
                     pos = seats[alt].index(None)
                 else:
                     pos = None
                     for k, j in enumerate(seats[alt]):
                         if j is None or experts[j] in resident[alt]:
                             continue
-                        if after[alt] + q - quotas[j] > bound or after[d] + quotas[j] - q > bound:
+                        if after[alt] + q - quotas[j] - slack > bound or after[d] + quotas[j] - q > bound:
                             continue
                         if not any(t is not None and experts[t] == experts[j] for t in seats[d]):
                             pos = k
@@ -296,8 +304,13 @@ def multi_slot_reference(loads, layout, rank, tags, minimum):
                     delta -= quotas[j]
                 seats[d][slots[i]], seats[alt][pos] = j, i
                 targets[i], slots[i] = alt, pos
-                after[alt] += delta
+                restored = max(0, after[alt] + delta - bound)
+                assert restored <= slack
+                after[alt] += delta - restored
                 after[d] -= delta
+                after[owners[i]] += restored
+                primary[e] += restored
+                quotas[i] -= restored
                 break
     used = [set() for _ in peers]
     hit = [e in resident[d] for e, d in zip(experts, targets, strict=True)]
@@ -498,6 +511,110 @@ def compare_schedules(impl, sym, x, ids, scores, mask, active, views, group, pro
         dist.barrier(group)
     impl.transfer_slices = previous
     return measurements
+
+
+def check_mixed_workspace(impl, index, sym, x, scores, mask, views, shared, activation):
+    """Send every route to rank 0 with an exact-sized workspace, including guard checks."""
+    layout = impl.layers[index][0]
+    rows = layout.capacity
+    assert rows == x.size(0) and layout.topk <= layout.masters
+    ids = torch.arange(layout.topk, dtype=torch.int32).expand(rows, -1).contiguous().to(x.device)
+    ref, counts = mega_moe(
+        x,
+        ids,
+        scores,
+        views[0],
+        views[1],
+        sym,
+        l1_weights_sf=views[2],
+        l2_weights_sf=views[3],
+        l1_bias=views[4],
+        l2_bias=views[5],
+        weight1_type=285,
+        weight2_type=285,
+        x_active_mask=mask,
+        **shared,
+        **activation,
+    )
+    # Keep all input tokens, but disable redistribution to hit the receive bound.
+    active = torch.zeros(rows, device=x.device, dtype=torch.uint8)
+    size, guard = layout.workspace_bytes, 4096
+    impl.workspace = None
+    buf = torch.empty(size + 2 * guard, dtype=torch.uint8, device=x.device)
+    impl.workspace = buf[guard : guard + size]
+    projections = rows * layout.shared_count
+    h, w = layout.hidden, layout.shared_width
+    shared_sizes = (
+        4 * projections * max(h, w),
+        projections * (w // 2),
+        rows * h,
+        4 * rows,
+        4 * projections,
+        2 * projections * h,
+    )
+    start = guard + size - sum((n + 511) // 512 * 512 for n in shared_sizes)
+    fences = (buf[:guard], buf[start - guard : start], buf[-guard:])
+    for fence in fences:
+        fence.fill_(165)
+    out, received = impl.run(index, sym, x, ids, scores, mask, active, views, shared, activation)
+    torch.npu.synchronize()
+    assert impl.workspace.data_ptr() == buf[guard:].data_ptr()
+    assert all(bool((fence.cpu() == 165).all()) for fence in fences)
+    assert int(received.sum().item()) == (rows * layout.topk * layout.ranks if dist.get_rank() == 0 else 0)
+    torch.testing.assert_close(counts.long(), received.long(), rtol=0, atol=0)
+    torch.testing.assert_close(ref, out, rtol=0, atol=0)
+    if dist.get_rank() == 0:
+        print("MIXED_WORKSPACE_CHECK", size, rows * layout.topk * layout.ranks, flush=True)
+
+    if layout.receive_budget >= rows * layout.topk * layout.ranks:
+        return
+    # Decode-like rows fill rank 1. Routes from the active rows choose rank 0
+    # and force a cold spare onto rank 1, consumed only in a late round.
+    logical = ids + layout.masters
+    logical[::4] = ids[::4]
+    physical = logical + logical // layout.masters * layout.spares
+    active[::4] = 1
+    impl.tags[index].fill_(-1)
+    reference, _ = mega_moe(
+        x,
+        physical,
+        scores,
+        views[0],
+        views[1],
+        sym,
+        l1_weights_sf=views[2],
+        l2_weights_sf=views[3],
+        l1_bias=views[4],
+        l2_bias=views[5],
+        weight1_type=285,
+        weight2_type=285,
+        x_active_mask=mask,
+        **shared,
+        **activation,
+    )
+    for cold in (True, False):
+        got, loads = impl.run(index, sym, x, logical, scores, mask, active, views, shared, activation)
+        torch.npu.synchronize()
+        assert all(bool((fence.cpu() == 165).all()) for fence in fences)
+        torch.testing.assert_close(got, reference, rtol=0, atol=0)
+        routed = impl.workspace[: logical.numel() * 4].view(torch.int32).cpu().view_as(logical)
+        total = torch.bincount(routed.flatten(), minlength=layout.slots * layout.ranks).int().to(x.device)
+        dist.all_reduce(total)
+        expected = total.view(layout.ranks, layout.slots).cpu()
+        rank = dist.get_rank()
+        assert torch.equal(expected[rank], loads.cpu().int())
+        assert int(expected[1].sum()) > layout.receive_budget
+        assert int(expected[1, layout.masters :].sum()) > 0
+        assert torch.equal(routed[active.cpu() == 0], physical.cpu()[active.cpu() == 0])
+        if rank == 0:
+            print(
+                "MIXED_OVERFLOW_CHECK",
+                cold,
+                layout.receive_budget,
+                int(expected[1].sum()),
+                int(expected[1, layout.masters :].sum()),
+                flush=True,
+            )
 
 
 def main():
@@ -784,6 +901,8 @@ def main():
         expect_replica = prefill and case not in {"even", "under_minimum", "mixed_primary", "padded_primary"}
         if not case.startswith("sweep_"):
             assert (sum(r["routes"] for r in results) > 0) == expect_replica
+        if case == "shared_prefill" and args.extended_prefill and masters >= layout.topk:
+            check_mixed_workspace(impl, index, sym, x, scores, mask, views, shared, activation)
     dist.barrier()
     if rank == 0:
         print("EP_PROBE_OK", flush=True)

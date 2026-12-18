@@ -201,10 +201,16 @@ The numerical test below exercises EP16.
 
 On this W4A8 path, the permute prologue, dispatch, GMM and combine
 use the same chunk capacity. This lets a single placement cover the
-whole prefill chunk. The count table can then be consumed once and the weight
-transfer can overlap dispatch. The extra workspace scales with the configured
-capacity. Both the chunk size and the placement decisions are private to the
-realtime operator.
+whole prefill chunk. The operator keeps the complete route table for
+the chunk and can overlap weight transfers with dispatch.
+
+On EP16 with W4A8 routed experts and W8A8 shared experts, a local capacity
+of at least 1024 rows enables a smaller projection workspace. Each receive
+round can hold up to twice the configured local row capacity times top-k,
+rounded up to 128 rows and capped at the full route count. If a rank receives
+more rows, it reuses the projection buffers over multiple rounds. All rounds
+use the same placement. Subsequent rounds reuse the weights loaded
+for the first round. The temporary storage limit never drops a route.
 
 In single-chunk W4A8 prefill, each sender already knows where each
 physical expert's rows start and end after permutation. For an eligible
@@ -257,8 +263,12 @@ therefore covers 64 tokens. The planner counts unused rows in the final
 tile of each primary as it accumulates load. It updates the estimate
 after allocating replicas, then checks for resident copies. It tries
 idle slots and destination swaps within the planned peak first. A
-second pass allows up to 1/16 above that original peak. Both passes
-preserve existing hits. With several slots per rank, the W4A8 planner
+second pass allows up to 1/16 above that original peak. If a resident
+copy cannot take its full quota, the owner can keep some rows. Both
+ranks must stay within this limit and the replica must still receive
+the configured minimum. Both passes preserve existing hits.
+
+With several slots per rank, the W4A8 planner
 reserves local matches, then fills empty slots and replaces unused
 copies in order of increasing current demand. It recomputes quotas for
 the current batch even when all selected copies are resident.
@@ -296,6 +306,10 @@ For two slots per rank and a local capacity above 2048, append
 `--packed-int4 --shape 384 5120 4608 --topk 6 --wide-prefill --extended-prefill 2092 --spares 2`
 to the base command. The device test checks concurrent transfers into
 different slots on one rank and reuse of those slots on a later call.
+Replace `--extended-prefill 2092` with `--extended-prefill 4096` to exercise the
+upper bound. The mixed EP16 checks exercise a heavily skewed receiver
+with cold and resident weights. They compare valid rows and per-expert
+counts with native MegaMoE.
 
 To drive every spare on the same receiver, append
 `--packed-int4 --shape 384 5120 4608 --topk 6 --wide-prefill --spares 4 --full-slot-check`
