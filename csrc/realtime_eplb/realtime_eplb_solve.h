@@ -363,7 +363,8 @@ public:
                     const int32_t limit = ReuseResidentTargets(resident, bestN);
                     BalancePackedRows(bestN, limit);
                 } else {
-                    MatchResidentSlots(resident, bestN);
+                    const int32_t limit = ReuseResidentSlots(resident, bestN);
+                    BalancePackedRows(bestN, limit);
                 }
             }
         }
@@ -444,25 +445,122 @@ public:
     }
 
 private:
-    // Multiple transfers can target a rank. Reserve all hits before placing
-    // misses so a cold transfer cannot evict a later hit from this plan.
-    __aicore__ inline void MatchResidentSlots(GM_ADDR resident, int32_t count)
+    // Preserve the per-expert quota while matching a multi-slot plan to
+    // resident weights. Index the resident slots by logical expert so a
+    // miss does not have to scan every rank and every staging slot.
+    __aicore__ inline int32_t ReuseResidentSlots(GM_ADDR resident, int32_t count)
     {
-        auto tags = candidateExpertIdsBuf_.Get<int32_t>();
-        auto used = slotBuf_.Get<int32_t>();
+        auto tags = afterBuf_.Get<int32_t>();
+        auto first = sortedBuf_.Get<int32_t>();
+        auto next = candidateExpertIdsBuf_.Get<int32_t>();
+        auto occupant = workTBuf_.Get<int32_t>();
         auto slots = bestSlotBuf_.Get<int32_t>();
+        auto owners = bestSBuf_.Get<int32_t>();
         auto targets = bestTBuf_.Get<int32_t>();
         auto experts = bestEBuf_.Get<int32_t>();
+        auto quotas = bestQBuf_.Get<int32_t>();
+        auto loads = rankBuf_.Get<int32_t>();
+        auto post = excessBuf_.Get<int32_t>();
+        auto used = slotBuf_.Get<int32_t>();
+        auto demand = globalBuf_.Get<int32_t>();
+        const int32_t capacity = numRanks_ * redundant_;
         AscendC::GlobalTensor<int32_t> saved;
         saved.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(resident));
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        AscendC::DataCopy(tags, saved, numRanks_ * redundant_);
+        AscendC::DataCopy(tags, saved, capacity);
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::Duplicate(first, -1, numExperts_);
+        AscendC::Duplicate(occupant, -1, capacity);
         for (uint32_t r = 0; r < numRanks_; ++r) {
+            post.SetValue(r, loads.GetValue(r));
             used.SetValue(r, 0);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t src = owners.GetValue(i);
+            const int32_t dst = targets.GetValue(i);
+            const int32_t q = quotas.GetValue(i);
+            post.SetValue(src, post.GetValue(src) - q);
+            post.SetValue(dst, post.GetValue(dst) + q);
+            occupant.SetValue(dst * redundant_ + slots.GetValue(i), i);
+        }
+        int32_t peak = 0;
+        for (uint32_t r = 0; r < numRanks_; ++r) {
+            peak = post.GetValue(r) > peak ? post.GetValue(r) : peak;
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        for (int32_t j = capacity - 1; j >= 0; --j) {
+            const int32_t e = tags.GetValue(j);
+            if (e >= 0 && e < static_cast<int32_t>(numExperts_)) {
+                next.SetValue(j, first.GetValue(e));
+                first.SetValue(e, j);
+            }
+        }
+        // A rank's open positions in this pass are temporary. Match the
+        // actual physical slots only after all destination swaps are done.
+        for (int32_t pass = 0; pass < 2; ++pass) {
+            const int32_t bound = pass == 0 ? peak : peak + peak / 16;
+            for (int32_t i = 0; i < count; ++i) {
+                const int32_t e = experts.GetValue(i);
+                const int32_t d = targets.GetValue(i);
+                const int32_t q = quotas.GetValue(i);
+                const int32_t origin = d * redundant_ + slots.GetValue(i);
+                const int32_t head = first.GetValue(e);
+                if (head < 0 || HasExpert(tags, d, e)) {
+                    continue;
+                }
+                for (int32_t link = head; link >= 0; link = next.GetValue(link)) {
+                    const int32_t r = link / redundant_;
+                    if (loads.GetValue(r) > peak || HasTransfer(occupant, experts, r, e)) {
+                        continue;
+                    }
+                    int32_t best = -1;
+                    int32_t otherRows = 0;
+                    for (uint32_t s = 0; s < redundant_; ++s) {
+                        const int32_t pos = r * redundant_ + s;
+                        const int32_t other = occupant.GetValue(pos);
+                        if (other < 0) {
+                            if (post.GetValue(r) + q <= bound) {
+                                best = pos;
+                                otherRows = 0;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (best >= 0) {
+                            continue;
+                        }
+                        const int32_t q2 = quotas.GetValue(other);
+                        const int32_t e2 = experts.GetValue(other);
+                        if (post.GetValue(r) + q - q2 > bound || post.GetValue(d) + q2 - q > bound ||
+                            HasExpert(tags, r, e2) || HasTransfer(occupant, experts, d, e2)) {
+                            continue;
+                        }
+                        best = pos;
+                        otherRows = q2;
+                    }
+                    if (best < 0) {
+                        continue;
+                    }
+                    const int32_t other = occupant.GetValue(best);
+                    if (other >= 0) {
+                        targets.SetValue(other, d);
+                        slots.SetValue(other, slots.GetValue(i));
+                    }
+                    occupant.SetValue(origin, other);
+                    occupant.SetValue(best, i);
+                    targets.SetValue(i, r);
+                    slots.SetValue(i, best % redundant_);
+                    post.SetValue(d, post.GetValue(d) + otherRows - q);
+                    post.SetValue(r, post.GetValue(r) + q - otherRows);
+                    break;
+                }
+            }
+        }
         for (int32_t i = 0; i < count; ++i) {
             const int32_t rank = targets.GetValue(i);
             const int32_t expert = experts.GetValue(i);
@@ -475,19 +573,52 @@ private:
                 }
             }
         }
+        // Reserve all hits first. Prefer invalid rows and then the resident
+        // with the least demand in the current step. No history buffer needed.
         for (int32_t i = 0; i < count; ++i) {
             if (slots.GetValue(i) >= 0) {
                 continue;
             }
-            const int32_t rank = targets.GetValue(i);
-            const uint32_t mask = used.GetValue(rank);
-            uint32_t slot = 0;
-            while ((mask & (1U << slot)) != 0) {
-                ++slot;
+            const int32_t r = targets.GetValue(i);
+            const uint32_t mask = used.GetValue(r);
+            int32_t best = -1;
+            int32_t cost = 0;
+            for (uint32_t slot = 0; slot < redundant_; ++slot) {
+                if ((mask & (1U << slot)) == 0) {
+                    const int32_t e = tags.GetValue(r * redundant_ + slot);
+                    const int32_t rows = e >= 0 && e < static_cast<int32_t>(numExperts_) ? demand.GetValue(e) : -1;
+                    if (best < 0 || rows < cost) {
+                        best = slot;
+                        cost = rows;
+                    }
+                }
             }
-            slots.SetValue(i, slot);
-            used.SetValue(rank, mask | (1U << slot));
+            slots.SetValue(i, best);
+            used.SetValue(r, mask | (1U << best));
         }
+        return peak + peak / 16;
+    }
+
+    __aicore__ inline bool HasExpert(const AscendC::LocalTensor<int32_t>& tags, int32_t r, int32_t expert)
+    {
+        for (uint32_t slot = 0; slot < redundant_; ++slot) {
+            if (tags.GetValue(r * redundant_ + slot) == expert) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    __aicore__ inline bool HasTransfer(const AscendC::LocalTensor<int32_t>& occupant,
+                                       const AscendC::LocalTensor<int32_t>& experts, int32_t r, int32_t expert)
+    {
+        for (uint32_t slot = 0; slot < redundant_; ++slot) {
+            const int32_t idx = occupant.GetValue(r * redundant_ + slot);
+            if (idx >= 0 && experts.GetValue(idx) == expert) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Remap before assigning individual sources. Every EP rank uses the
@@ -573,6 +704,7 @@ private:
         constexpr int32_t receiveTiles = 7;
         constexpr int32_t overlapTiles = 6;
         const auto tags = afterBuf_.Get<int32_t>();
+        const auto slots = bestSlotBuf_.Get<int32_t>();
         const auto owners = bestSBuf_.Get<int32_t>();
         const auto targets = bestTBuf_.Get<int32_t>();
         const auto experts = bestEBuf_.Get<int32_t>();
@@ -586,7 +718,7 @@ private:
         }
         for (int32_t i = 0; i < count; ++i) {
             const int32_t owner = owners.GetValue(i);
-            if (tags.GetValue(targets.GetValue(i)) != experts.GetValue(i)) {
+            if (tags.GetValue(targets.GetValue(i) * redundant_ + slots.GetValue(i)) != experts.GetValue(i)) {
                 cold.SetValue(owner, cold.GetValue(owner) + 1);
             }
         }
@@ -606,7 +738,7 @@ private:
             const int32_t srcRows = post.GetValue(src);
             const int32_t dstRows = post.GetValue(dst);
             const int32_t write = sends == 0 ? 0 : setupTiles + sendTiles * sends;
-            const int32_t read = tags.GetValue(dst) == e ? 0 : receiveTiles * sends;
+            const int32_t read = tags.GetValue(dst * redundant_ + slots.GetValue(i)) == e ? 0 : receiveTiles * sends;
             const int32_t srcWork = srcRows + own / 4 + tileRows * write + padding.GetValue(src);
             const int32_t dstWork = dstRows + q * 3 / 8 + tileRows * (read - overlapTiles) +
                                     padding.GetValue(dst) + ((-q) & (tileRows - 1));

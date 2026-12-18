@@ -246,18 +246,16 @@ and the remaining flag budget. Each later expert retains at least one
 notification. Batched decode keeps its original expert numbering even
 when empty experts are skipped.
 
-With multiple spare slots the planner reserves already resident
-matches before assigning the remaining transfers to free slots on
-the chosen rank. The following cost adjustments apply to one spare
-per rank.
-
 On A3, the W4A8 projection packs two rows per token. Each 128-row tile
 therefore covers 64 tokens. The planner counts unused rows in the final
 tile of each primary as it accumulates load. It updates the estimate
 after allocating replicas, then checks for resident copies. It tries
 idle slots and destination swaps within the planned peak first. A
 second pass allows up to 1/16 above that original peak. Both passes
-preserve existing hits.
+preserve existing hits. With several slots per rank, the W4A8 planner
+reserves local matches, then fills empty slots and replaces unused
+copies in order of increasing current demand. It recomputes quotas for
+the current batch even when all selected copies are resident.
 
 The planner then revisits each split in forward and reverse order to
 account for replicas sharing an owner. It estimates time from padded

@@ -236,21 +236,96 @@ def multi_slot_reference(loads, layout, rank, tags, minimum):
                 plan = proposal
                 upper = mid - 1
 
-    used = [set() for _ in peers]
+    primary = totals.copy()
+    after = before.copy()
+    seats = [[None] * r for _ in peers]
     slots = []
-    for expert, dst, quota in plan:
-        totals[expert] -= quota
-        prior = tags[dst * r : (dst + 1) * r]
-        hit = prior.index(expert) if expert in prior else None
-        slots.append(hit)
-        if hit is not None:
-            used[dst].add(hit)
-    for i, (_, dst, _) in enumerate(plan):
-        if slots[i] is None:
-            slots[i] = min(set(range(r)) - used[dst])
+    owners, experts, targets, quotas = [], [], [], []
+    for idx, (e, d, q) in enumerate(plan):
+        s = e // m
+        owners.append(s)
+        experts.append(e)
+        targets.append(d)
+        quotas.append(q)
+        after[s] -= q
+        after[d] += q
+        primary[e] -= q
+        slots.append(seats[d].index(None))
+        seats[d][slots[-1]] = idx
+    if not layout.packed_int4:
+        return apportion(loads, layout, rank, primary, experts, targets, quotas, slots)
+
+    resident = [tags[d * r : (d + 1) * r] for d in peers]
+    peak = max(after)
+    limit = peak + peak // 16
+    for bound in (peak, limit):
+        for i, e in enumerate(experts):
+            d, q = targets[i], quotas[i]
+            if e in resident[d]:
+                continue
+            for alt in peers:
+                if e not in resident[alt] or before[alt] > peak:
+                    continue
+                if any(j is not None and experts[j] == e for j in seats[alt]):
+                    continue
+                if None in seats[alt] and after[alt] + q <= bound:
+                    pos = seats[alt].index(None)
+                else:
+                    pos = None
+                    for k, j in enumerate(seats[alt]):
+                        if j is None or experts[j] in resident[alt]:
+                            continue
+                        if after[alt] + q - quotas[j] > bound or after[d] + quotas[j] - q > bound:
+                            continue
+                        if not any(t is not None and experts[t] == experts[j] for t in seats[d]):
+                            pos = k
+                            break
+                    if pos is None:
+                        continue
+                j = seats[alt][pos]
+                delta = q
+                if j is not None:
+                    targets[j], slots[j] = d, slots[i]
+                    delta -= quotas[j]
+                seats[d][slots[i]], seats[alt][pos] = j, i
+                targets[i], slots[i] = alt, pos
+                after[alt] += delta
+                after[d] -= delta
+                break
+    used = [set() for _ in peers]
+    hit = [e in resident[d] for e, d in zip(experts, targets, strict=True)]
+    cold = [0] * layout.ranks
+    for i, dst in enumerate(targets):
+        if hit[i]:
+            slots[i] = resident[dst].index(experts[i])
             used[dst].add(slots[i])
-    experts, targets, quotas = zip(*plan, strict=True) if plan else ([], [], [])
-    return apportion(loads, layout, rank, totals, experts, targets, quotas, slots)
+        else:
+            cold[owners[i]] += 1
+    for i, dst in enumerate(targets):
+        if not hit[i]:
+            values = resident[dst]
+            free = [k for k in range(r) if k not in used[dst]]
+            slots[i] = min(free, key=lambda k: totals[values[k]] if values[k] >= 0 else -1)
+            used[dst].add(slots[i])
+    masters = layout.masters
+    pads = [sum((-n) % 64 for n in primary[start : start + masters]) for start in range(0, len(primary), masters)]
+    for i in list(range(len(experts))) + list(reversed(range(len(experts)))):
+        s, e, d = owners[i], experts[i], targets[i]
+        a = after[s] + (128 + 512 * cold[s] if cold[s] else 0) + primary[e] // 4 + pads[s]
+        b = after[d] + quotas[i] * 3 // 8 - 384 + (448 * cold[s] if not hit[i] else 0) + pads[d] + (-quotas[i]) % 64
+        step = ((3 * abs(a - b) + 256) // 512) * (64 if a >= b else -64) + (-quotas[i]) % 64
+        delta = min(
+            limit - after[d],
+            primary[e] - 1,
+            max(step, after[s] - limit, minimum - quotas[i]),
+        )
+        primary[e] -= delta
+        quotas[i] += delta
+        after[s] -= delta
+        after[d] += delta
+        assert primary[e] > 0 and quotas[i] >= minimum and max(after) <= limit
+    assert sum(primary) + sum(quotas) == int(loads.sum())
+    return apportion(loads, layout, rank, primary, experts, targets, quotas, slots)
 
 
 def check_quota(m, layout, device, case, hot, valid, routed, logical, rank, previous, minimum):
