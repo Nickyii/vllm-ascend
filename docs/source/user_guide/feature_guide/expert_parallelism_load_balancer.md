@@ -156,6 +156,13 @@ observed the same receive completion before unpermute. During packed
 prefill, both then process disjoint token rows. If the protocol or row
 partition headers differ, only the original consumer subblocks run it.
 
+When a large primary expert is scheduled first, dispatch can publish a
+tile-aligned prefix of its input. Cube starts the first projection while
+the vector cores fetch and unpack the rest of that expert. Each Cube
+core consumes the prefix signal exactly once, even when it has no tiles
+in that prefix. Activation readiness still follows the original expert
+boundaries.
+
 The layout accepts EP8 or EP16, up to 512 logical experts, at most 62 primary
 experts per rank and top-k up to 8. The hidden size and combined gate/up
 widths must be multiples of 512. W8A8 supports up to 1024 rows per rank.

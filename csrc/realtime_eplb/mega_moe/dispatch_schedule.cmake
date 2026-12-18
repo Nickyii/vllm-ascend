@@ -609,6 +609,100 @@ if(_v2_sync_sha STREQUAL "74fcf529374bd40bd8b9cae9f650df02963dd4a2a28eddb3993d42
         message(FATAL_ERROR "Missing the packed post-sync unpermute hook")
     endif()
 endif()
+# Publish a tile-aligned prefix of the first large primary as soon as
+# it is in the input buffer. Its GMM1 can run during the remaining pulls.
+string(REPLACE "    uint32_t leadRows_{0};"
+    [=[    uint32_t leadRows_{0};
+
+    CATLASS_DEVICE uint32_t FirstPanelRows(Params const& p) const
+    {
+        constexpr uint32_t tile = L1TileShape::M / GATE_UP_ROWS_PER_TOKEN;
+        constexpr uint32_t signals = SYNCFLAGC2V * CROSS_CORE_FLAG_MAX_SET_COUNT;
+        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> && !BatchedDispatch &&
+                      !MASK_ROUTING && !DedupOn_) {
+            if (leadGroup_ != 0 && leadRows_ >= 16 * tile && p.expertPerRank + 2 <= signals &&
+                p.ptrMaskBuffer == nullptr) {
+                return (leadRows_ / (4 * tile)) * tile;
+            }
+        }
+        return 0;
+    }
+
+    CATLASS_DEVICE void PullFirstPanel(Params const& p, uint32_t start, uint32_t count)
+    {
+        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+            uint32_t row = start + count * coreIdx / coreNum;
+            const uint32_t stop = start + count * (coreIdx + 1) / coreNum;
+            uint32_t peer = 0;
+            uint32_t limit = p.EP;
+            while (peer < limit) {
+                const uint32_t mid = (peer + limit) / 2;
+                if (cumsumMM.GetValue(mid * p.expertPerRank + leadGroup_) <= row) {
+                    peer = mid + 1;
+                } else {
+                    limit = mid;
+                }
+            }
+            const int64_t k = p.problemShape.k();
+            while (row < stop && peer < p.EP) {
+                const uint32_t idx = peer * p.expertPerRank + leadGroup_;
+                const uint32_t end = cumsumMM.GetValue(idx);
+                if (row < end) {
+                    const uint32_t from = peer ? cumsumMM.GetValue(idx - p.expertPerRank) : 0;
+                    const uint32_t source = ubPreSumBeforeRankCache.GetValue(idx) + row - from;
+                    const uint32_t next = end < stop ? end : stop;
+                    AscendC::GlobalTensor<ElementABefore> remote;
+                    remote.SetGlobalBuffer(reinterpret_cast<__gm__ ElementABefore*>(
+                        shmem(0, peer) + peermemInfo.offsetA));
+                    const int64_t out = static_cast<int64_t>(leadBase_) * p.gmm1InputExpertSlotWidth + row * k;
+                    FetchAndPreprocessInt8ToInt4(out, gmPerTokenScale1[leadBase_ + row],
+                                                 remote[source * (k + ALIGN_512)], next - row, k);
+                    row = next;
+                }
+                ++peer;
+            }
+        }
+    }]=] dispatch "${dispatch}")
+string(REPLACE "                    PullRecvExpertRows(params, expert, firstRow, pingpongIdx);"
+    [=[                    const uint32_t head = groupIdx == 0 ? FirstPanelRows(params) : 0;
+                    if (head != 0) {
+                        PullFirstPanel(params, 0, head);
+                        AscendC::SyncAll<true>();
+                        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
+                        ++syncgmm1Idx;
+                        PullFirstPanel(params, head, leadRows_ - head);
+                    } else {
+                        PullRecvExpertRows(params, expert, firstRow, pingpongIdx);
+                    }]=] dispatch "${dispatch}")
+string(REPLACE [=[                const uint32_t loops = RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx,
+                    rows * GATE_UP_ROWS_PER_TOKEN, startCoreIdx, syncGroupIdx, readyExperts,
+                    w1PrefetchRangeThisRound, gmB1, offset * params.gmm1InputExpertSlotWidth,
+                    0, offset * params.gmmOutPreRowStride);]=]
+    [=[                const uint32_t head = groupIdx == 0 ? FirstPanelRows(params) : 0;
+                uint32_t loops = 0;
+                if (head != 0) {
+                    // The extra V2C credit is local to the prefix. Drain it
+                    // even on Cube cores with no block in the first panel.
+                    uint32_t firstReady = 0;
+                    loops = RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx,
+                        head * GATE_UP_ROWS_PER_TOKEN, startCoreIdx, firstReady, readyExperts,
+                        w1PrefetchRangeThisRound, gmB1, offset * params.gmm1InputExpertSlotWidth,
+                        0, offset * params.gmmOutPreRowStride);
+                    if (firstReady == 0) {
+                        AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT);
+                        ++syncgmmIdx;
+                    }
+                }
+                const int64_t tail = offset + head * GATE_UP_ROWS_PER_TOKEN;
+                loops += RunGmm1Expert(params, blockScheduler, blockMmad, groupIdx,
+                    (rows - head) * GATE_UP_ROWS_PER_TOKEN, (startCoreIdx + loops) % coreNum,
+                    syncGroupIdx, readyExperts, w1PrefetchRangeThisRound, gmB1,
+                    tail * params.gmm1InputExpertSlotWidth, 0, tail * params.gmmOutPreRowStride);]=]
+    dispatch "${dispatch}")
+if(NOT dispatch MATCHES "PullFirstPanel\\(params, head" OR NOT dispatch MATCHES "if \\(firstReady == 0\\)" OR
+   NOT dispatch MATCHES "uint32_t FirstPanelRows")
+    message(FATAL_ERROR "Missing first-panel dispatch or Cube completion hook")
+endif()
 file(WRITE "${_eplb_schedule}/mega_moe_arch22.h" "${entry}")
 file(WRITE "${_eplb_schedule}/mega_moe_kernel_a3.hpp" "${dispatch}")
 message(STATUS "Realtime MegaMoE: enabled A3 dispatch overlap")
